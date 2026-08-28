@@ -1,0 +1,35 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.{{.ManifestVersion}}.schema.json
+
+PackageIdentifier: {{.PackageIdentifier}}
+PackageVersion: {{y .PackageVersion}}
+InstallerType: {{.InstallerType}}
+NestedInstallerType: {{.NestedInstallerType}}
+Commands:
+{{- range .Commands}}
+- {{y .}}
+{{- end}}
+{{- if .ReleaseDate}}
+ReleaseDate: {{.ReleaseDate}}
+{{- end}}
+Installers:
+{{- range .Installers}}
+- Architecture: {{.Architecture}}
+  NestedInstallerFiles:
+  {{- range .NestedInstallerFiles}}
+  - RelativeFilePath: {{y .RelativeFilePath}}
+    {{- if .PortableCommandAlias}}
+    PortableCommandAlias: {{y .PortableCommandAlias}}
+    {{- end}}
+  {{- end}}
+  InstallerUrl: {{.InstallerUrl}}
+  InstallerSha256: {{.InstallerSha256}}
+  {{- if .Dependencies}}
+  Dependencies:
+    PackageDependencies:
+    {{- range .Dependencies}}
+    - PackageIdentifier: {{.}}
+    {{- end}}
+  {{- end}}
+{{- end}}
+ManifestType: installer
+ManifestVersion: {{.ManifestVersion}}

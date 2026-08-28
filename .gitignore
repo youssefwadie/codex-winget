@@ -1,0 +1,43 @@
+# If you prefer the allow list template instead of the deny list, see community template:
+# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
+#
+# Binaries for programs and plugins
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binary, built with `go test -c`
+*.test
+
+# Code coverage profiles and other test artifacts
+*.out
+coverage.*
+*.coverprofile
+profile.cov
+
+# Dependency directories (remove the comment below to include it)
+# vendor/
+
+# Go workspace file
+go.work
+go.work.sum
+
+# env file
+.env
+
+# Editor/IDE
+# .idea/
+# .vscode/
+
+# --- codex-winget ---
+
+# Build output. The Windows name is covered by *.exe above; this is the
+# extensionless one from a non-Windows `go build`. Anchored to the repo root:
+# unanchored, it also matches the cmd/codex-winget/ source directory.
+/codex-winget
+
+# The assembled installer archive. Rebuilt from release assets on demand and
+# ~127 MB per version, so it is never committed.
+dist/

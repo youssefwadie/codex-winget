@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.{{.ManifestVersion}}.schema.json
+
+PackageIdentifier: {{.PackageIdentifier}}
+PackageVersion: {{y .PackageVersion}}
+PackageLocale: {{.PackageLocale}}
+Publisher: {{y .Publisher}}
+PublisherUrl: {{.PublisherUrl}}
+PublisherSupportUrl: {{.PublisherSupportUrl}}
+Author: {{y .Author}}
+PackageName: {{y .PackageName}}
+PackageUrl: {{.PackageUrl}}
+License: {{y .License}}
+LicenseUrl: {{.LicenseUrl}}
+Copyright: {{y .Copyright}}
+CopyrightUrl: {{.CopyrightUrl}}
+ShortDescription: {{y .ShortDescription}}
+Moniker: {{y .Moniker}}
+Tags:
+{{- range .Tags}}
+- {{y .}}
+{{- end}}
+{{- if .ReleaseNotes}}
+ReleaseNotes: |-
+{{indent 2 .ReleaseNotes}}
+{{- end}}
+{{- if .ReleaseNotesUrl}}
+ReleaseNotesUrl: {{.ReleaseNotesUrl}}
+{{- end}}
+ManifestType: defaultLocale
+ManifestVersion: {{.ManifestVersion}}
