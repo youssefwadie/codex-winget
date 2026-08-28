@@ -41,3 +41,9 @@ go.work.sum
 # The assembled installer archive. Rebuilt from release assets on demand and
 # ~127 MB per version, so it is never committed.
 dist/
+
+# Generated from the archive in dist/ on every run, and not portable: the
+# InstallerSha256 hashes a file that is not committed, the InstallerUrl is a
+# loopback address that changes with -port, and the architecture is whichever
+# machine did the build.
+manifests/
