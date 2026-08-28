@@ -3,8 +3,8 @@
 Builds a WinGet package for the **OpenAI Codex CLI** from its GitHub releases and
 installs it locally.
 
-It exists because winget-pkgs upstream lags badly — it sits at **0.146.1** while
-`openai/codex` stable is **0.150.1**.
+It exists because [winget-pkgs upstream](https://github.com/microsoft/winget-pkgs/tree/master/manifests/o/OpenAI/Codex) lags badly — it sits at **0.146.1** while
+[`openai/codex`](https://github.com/openai/codex/releases) stable is **0.150.1**.
 
 ```
 go run ./cmd/codex-winget
