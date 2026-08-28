@@ -1,22 +1,4 @@
-// Command codex-winget builds a WinGet package for the OpenAI Codex CLI from its
-// GitHub releases and installs it locally.
-//
-// It exists because winget-pkgs upstream lags well behind openai/codex releases.
-//
-// The package is assembled rather than taken as it ships. A winget package
-// installs one archive and places only the files inside it, while the Codex
-// release spreads binaries that have to land in one directory across several
-// assets, so the installer asset and everything in bundledAssets are merged into
-// a single archive under dist/. The manifest under manifests/ describes that
-// archive and nothing else: its nested file list and InstallerSha256 are read
-// back off the finished file, so what is described is what is installed.
-//
-// Nothing is published. The archive is served on loopback while winget fetches
-// it, because the manifest schema will not accept a file path for InstallerUrl.
-//
-// The values that change (asset names, dependencies, locale metadata) live in
-// codex.json, and the manifest shape lives in templates/. This handles exactly
-// one installer shape: a zip of portable exes.
+// Command codex-winget builds and locally installs a WinGet package for Codex.
 package main
 
 import (
@@ -43,76 +25,42 @@ import (
 	"time"
 )
 
-const definitionFile = "codex.json"
-
-// ---------------------------------------------------------------- config
-
-type Config struct {
-	PackageIdentifier string    `json:"packageIdentifier"`
-	ManifestVersion   string    `json:"manifestVersion"`
-	DefaultLocale     string    `json:"defaultLocale"`
-	Source            Source    `json:"source"`
-	Installer         Installer `json:"installer"`
-	Locale            Locale    `json:"locale"`
-}
-
-type Source struct {
-	Owner                string `json:"owner"`
-	Repo                 string `json:"repo"`
-	TagPattern           string `json:"tagPattern"`
-	DownloadURLPattern   string `json:"downloadUrlPattern"`
-	MetadataLatestURL    string `json:"metadataLatestUrl"`
-	MetadataVersionURL   string `json:"metadataVersionUrl"`
-	StableVersionPattern string `json:"stableVersionPattern"`
-}
-
-type Installer struct {
-	InstallerType       string     `json:"installerType"`
-	NestedInstallerType string     `json:"nestedInstallerType"`
-	Commands            []string   `json:"commands"`
-	Architectures       []ArchSpec `json:"architectures"`
-}
+const (
+	repoMarker            = "go.mod"
+	packageIdentifier     = "OpenAI.Codex"
+	manifestVersion       = "1.12.0"
+	defaultLocale         = "en-US"
+	githubOwner           = "openai"
+	githubRepo            = "codex"
+	tagPrefix             = "rust-v"
+	metadataLatestURL     = "https://releases.openai.com/codex/channels/latest"
+	metadataVersionURL    = "https://releases.openai.com/codex/releases/%s/release.json"
+	releaseNotesMaxLength = 9800
+)
 
 type ArchSpec struct {
-	Architecture         string         `json:"architecture"`
-	Asset                string         `json:"asset"`
-	PortableCommandAlias string         `json:"portableCommandAlias"`
-	AliasEntryPattern    string         `json:"aliasEntryPattern"`
-	Dependencies         []string       `json:"dependencies"`
-	BundledAssets        []BundledAsset `json:"bundledAssets"`
+	Architecture string
+	Target       string
+	Dependencies []string
 }
 
-// A BundledAsset is a release asset whose contents belong in the package but
-// which the installer asset does not carry. Its matching entry is merged into
-// the archive under PackAs, the name the program looking for it expects.
-type BundledAsset struct {
-	Asset        string `json:"asset"`
-	EntryPattern string `json:"entryPattern"`
-	PackAs       string `json:"packAs"`
-	Note         string `json:"note"`
+func (a ArchSpec) installerAsset() string {
+	return "codex-" + a.Target + ".exe.zip"
 }
 
-// Field names deliberately match the winget manifest keys so the templates can
-// use the same spelling the schema does.
-type Locale struct {
-	Publisher             string   `json:"publisher"`
-	PublisherUrl          string   `json:"publisherUrl"`
-	PublisherSupportUrl   string   `json:"publisherSupportUrl"`
-	Author                string   `json:"author"`
-	PackageName           string   `json:"packageName"`
-	PackageUrl            string   `json:"packageUrl"`
-	License               string   `json:"license"`
-	LicenseUrl            string   `json:"licenseUrl"`
-	Copyright             string   `json:"copyright"`
-	CopyrightUrl          string   `json:"copyrightUrl"`
-	ShortDescription      string   `json:"shortDescription"`
-	Moniker               string   `json:"moniker"`
-	Tags                  []string `json:"tags"`
-	IncludeReleaseNotes   bool     `json:"includeReleaseNotes"`
-	ReleaseNotesMaxLength int      `json:"releaseNotesMaxLength"`
+func (a ArchSpec) installerEntry() string {
+	return strings.TrimSuffix(a.installerAsset(), ".zip")
 }
 
-// ------------------------------------------------------- release metadata
+func (a ArchSpec) codeModeAsset() string {
+	return "codex-code-mode-host-" + a.Target + ".exe.zip"
+}
+
+type archiveSource struct {
+	Asset  string
+	Entry  string
+	PackAs string
+}
 
 type releaseDoc struct {
 	TagName     string  `json:"tag_name"`
@@ -135,22 +83,14 @@ func (r *releaseDoc) findAsset(name string) (*asset, bool) {
 	return nil, false
 }
 
-// ---------------------------------------------------------- template data
-
 type manifestData struct {
 	PackageIdentifier string
 	PackageVersion    string
 	ManifestVersion   string
 	DefaultLocale     string
-	PackageLocale     string
 
-	InstallerType       string
-	NestedInstallerType string
-	Commands            []string
-	ReleaseDate         string
-	Installers          []installerEntry
-
-	Locale
+	ReleaseDate     string
+	Installers      []installerEntry
 	ReleaseNotes    string
 	ReleaseNotesUrl string
 }
@@ -167,8 +107,6 @@ type nestedFile struct {
 	RelativeFilePath     string
 	PortableCommandAlias string
 }
-
-// ------------------------------------------------------------------ main
 
 var httpClient = &http.Client{Timeout: 60 * time.Second}
 
@@ -216,35 +154,28 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 		outRoot = filepath.Join(repoRoot, "manifests")
 	}
 
-	cfg, err := loadConfig(filepath.Join(repoRoot, definitionFile))
-	if err != nil {
-		return err
-	}
-	step("%s (definition: %s)", cfg.PackageIdentifier, definitionFile)
+	step(packageIdentifier)
 
-	resolved, err := resolveVersion(cfg, version, channel)
+	resolved, err := resolveVersion(version, channel)
 	if err != nil {
 		return err
 	}
-	tag := expand(cfg.Source.TagPattern, map[string]string{"version": resolved})
+	tag := tagPrefix + resolved
 	info("version %s (tag %s)", resolved, tag)
 
-	arch, ok := hostArch(cfg)
+	arch, ok := hostArch()
 	if !ok {
-		return fmt.Errorf("no architecture in %s matches %s", definitionFile, runtime.GOARCH)
+		return fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
 	}
 
-	// The archive is built before the manifest because the manifest describes
-	// it: the nested file list and InstallerSha256 are read back off the
-	// finished file rather than predicted.
-	pkg, err := buildPackage(repoRoot, cfg, arch, resolved, tag, force)
+	pkg, err := buildPackage(repoRoot, arch, resolved, tag, force)
 	if err != nil {
 		return err
 	}
-	pkg.URL = fmt.Sprintf("http://127.0.0.1:%d/%s", port, arch.Asset)
+	pkg.URL = fmt.Sprintf("http://127.0.0.1:%d/%s", port, arch.installerAsset())
 
-	outDir := manifestDir(outRoot, cfg.PackageIdentifier, resolved)
-	if err := generate(repoRoot, cfg, arch, resolved, tag, outDir, pkg, port); err != nil {
+	outDir := manifestDir(outRoot, packageIdentifier, resolved)
+	if err := generate(repoRoot, arch, resolved, tag, outDir, pkg); err != nil {
 		return err
 	}
 
@@ -260,8 +191,6 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 		return nil
 	}
 
-	// InstallerUrl has to be http(s) — the schema will not accept a file path —
-	// so the archive is served on loopback for as long as winget is fetching it.
 	stop, err := serveLoopback(filepath.Dir(pkg.Path), port)
 	if err != nil {
 		return err
@@ -273,33 +202,25 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 		"--accept-package-agreements", "--accept-source-agreements"); err != nil {
 		return fmt.Errorf("install failed: %w", err)
 	}
-	step("Installed %s %s", cfg.PackageIdentifier, resolved)
+	step("Installed %s %s", packageIdentifier, resolved)
 	return nil
 }
 
-func generate(repoRoot string, cfg *Config, arch ArchSpec, resolved, tag, outDir string, pkg localPackage, port int) error {
-	// Release date and notes are best-effort: the anonymous GitHub API allows
-	// 60 requests/hour, so being rate-limited must not fail the build.
+func generate(repoRoot string, arch ArchSpec, resolved, tag, outDir string, pkg localPackage) error {
 	releaseDate, releaseNotes := "", ""
-	if ghRelease, ghErr := fetchGitHubRelease(cfg, tag); ghErr != nil {
+	if ghRelease, ghErr := fetchGitHubRelease(tag); ghErr != nil {
 		info("release date and notes unavailable (%v); continuing without them", ghErr)
 	} else {
 		releaseDate = isoDate(ghRelease.PublishedAt)
-		if cfg.Locale.IncludeReleaseNotes {
-			releaseNotes = cleanNotes(ghRelease.Body, cfg.Locale.ReleaseNotesMaxLength)
-		}
+		releaseNotes = cleanNotes(ghRelease.Body, releaseNotesMaxLength)
 	}
 
 	data := manifestData{
-		PackageIdentifier:   cfg.PackageIdentifier,
-		PackageVersion:      resolved,
-		ManifestVersion:     cfg.ManifestVersion,
-		DefaultLocale:       cfg.DefaultLocale,
-		PackageLocale:       cfg.DefaultLocale,
-		InstallerType:       cfg.Installer.InstallerType,
-		NestedInstallerType: cfg.Installer.NestedInstallerType,
-		Commands:            cfg.Installer.Commands,
-		ReleaseDate:         releaseDate,
+		PackageIdentifier: packageIdentifier,
+		PackageVersion:    resolved,
+		ManifestVersion:   manifestVersion,
+		DefaultLocale:     defaultLocale,
+		ReleaseDate:       releaseDate,
 		Installers: []installerEntry{{
 			Architecture:         arch.Architecture,
 			InstallerUrl:         pkg.URL,
@@ -307,23 +228,22 @@ func generate(repoRoot string, cfg *Config, arch ArchSpec, resolved, tag, outDir
 			NestedInstallerFiles: pkg.Nested,
 			Dependencies:         arch.Dependencies,
 		}},
-		Locale:          cfg.Locale,
 		ReleaseNotes:    releaseNotes,
-		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", cfg.Source.Owner, cfg.Source.Repo, tag),
+		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", githubOwner, githubRepo, tag),
 	}
 
 	step("Writing manifests to %s", rel(repoRoot, outDir))
-	return writeManifests(repoRoot, cfg, outDir, data)
+	return writeManifests(repoRoot, outDir, data)
 }
 
-func writeManifests(repoRoot string, cfg *Config, outDir string, data manifestData) error {
+func writeManifests(repoRoot, outDir string, data manifestData) error {
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
 	files := []struct{ tmpl, name string }{
-		{"version.yaml.tmpl", cfg.PackageIdentifier + ".yaml"},
-		{"installer.yaml.tmpl", cfg.PackageIdentifier + ".installer.yaml"},
-		{"locale.yaml.tmpl", cfg.PackageIdentifier + ".locale." + cfg.DefaultLocale + ".yaml"},
+		{"version.yaml.tmpl", packageIdentifier + ".yaml"},
+		{"installer.yaml.tmpl", packageIdentifier + ".installer.yaml"},
+		{"locale.yaml.tmpl", packageIdentifier + ".locale." + defaultLocale + ".yaml"},
 	}
 	for _, f := range files {
 		out, err := render(filepath.Join(repoRoot, "templates", f.tmpl), data)
@@ -338,22 +258,18 @@ func writeManifests(repoRoot string, cfg *Config, outDir string, data manifestDa
 	return nil
 }
 
-// ------------------------------------------------------- version resolution
-
-func resolveVersion(cfg *Config, want, channel string) (string, error) {
+func resolveVersion(want, channel string) (string, error) {
 	if want != "" && want != "latest" {
 		return strings.TrimPrefix(strings.TrimPrefix(want, "rust-v"), "v"), nil
 	}
 
 	stableOnly := channel != "any"
 
-	// Preferred: releases.openai.com. No rate limit, and it only ever points at
-	// a stable release. This is the order the official install.ps1 uses too.
-	if stableOnly && cfg.Source.MetadataLatestURL != "" {
+	if stableOnly {
 		var doc releaseDoc
-		if err := getJSON(cfg.Source.MetadataLatestURL, &doc); err == nil && doc.TagName != "" {
-			if v, err := versionFromTag(cfg.Source.TagPattern, doc.TagName); err == nil {
-				return v, checkStable(cfg, v)
+		if err := getJSON(metadataLatestURL, &doc); err == nil && doc.TagName != "" {
+			if v, err := versionFromTag(doc.TagName); err == nil {
+				return v, checkStable(v)
 			}
 		}
 		info("vendor metadata unavailable; falling back to the GitHub API")
@@ -361,27 +277,25 @@ func resolveVersion(cfg *Config, want, channel string) (string, error) {
 
 	if stableOnly {
 		var doc releaseDoc
-		url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", cfg.Source.Owner, cfg.Source.Repo)
+		url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", githubOwner, githubRepo)
 		if err := getJSON(url, &doc); err != nil {
 			return "", fmt.Errorf("resolving latest stable release: %w", err)
 		}
-		v, err := versionFromTag(cfg.Source.TagPattern, doc.TagName)
+		v, err := versionFromTag(doc.TagName)
 		if err != nil {
 			return "", err
 		}
-		return v, checkStable(cfg, v)
+		return v, checkStable(v)
 	}
 
-	// channel=any: GitHub lists releases by creation date, which is not the same
-	// as version order, so compare versions explicitly.
 	var docs []releaseDoc
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases?per_page=100", cfg.Source.Owner, cfg.Source.Repo)
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases?per_page=100", githubOwner, githubRepo)
 	if err := getJSON(url, &docs); err != nil {
 		return "", fmt.Errorf("listing releases: %w", err)
 	}
 	versions := make([]string, 0, len(docs))
 	for _, d := range docs {
-		if v, err := versionFromTag(cfg.Source.TagPattern, d.TagName); err == nil {
+		if v, err := versionFromTag(d.TagName); err == nil {
 			versions = append(versions, v)
 		}
 	}
@@ -392,40 +306,25 @@ func resolveVersion(cfg *Config, want, channel string) (string, error) {
 	return versions[len(versions)-1], nil
 }
 
-// checkStable guards against a "latest" lookup quietly returning a prerelease.
-func checkStable(cfg *Config, v string) error {
-	if cfg.Source.StableVersionPattern == "" {
-		return nil
-	}
-	re, err := regexp.Compile(cfg.Source.StableVersionPattern)
-	if err != nil {
-		return fmt.Errorf("bad stableVersionPattern: %w", err)
-	}
-	if !re.MatchString(v) {
+var stableVersionRe = regexp.MustCompile(`^[0-9]+[.][0-9]+[.][0-9]+$`)
+
+func checkStable(v string) error {
+	if !stableVersionRe.MatchString(v) {
 		return fmt.Errorf("resolved %q is not a stable version; pass -channel any to accept prereleases", v)
 	}
 	return nil
 }
 
-// versionFromTag turns "rust-v0.150.1" into "0.150.1" using the configured
-// tagPattern, so the mapping stays in the config rather than in code.
-func versionFromTag(pattern, tag string) (string, error) {
-	idx := strings.Index(pattern, "{version}")
-	if idx < 0 {
-		return "", errors.New("tagPattern must contain {version}")
+func versionFromTag(tag string) (string, error) {
+	version, ok := strings.CutPrefix(tag, tagPrefix)
+	if !ok || version == "" {
+		return "", fmt.Errorf("tag %q does not start with %q", tag, tagPrefix)
 	}
-	re := regexp.MustCompile("^" + regexp.QuoteMeta(pattern[:idx]) + "(.+)" + regexp.QuoteMeta(pattern[idx+len("{version}"):]) + "$")
-	m := re.FindStringSubmatch(tag)
-	if m == nil {
-		return "", fmt.Errorf("tag %q does not match pattern %q", tag, pattern)
-	}
-	return m[1], nil
+	return version, nil
 }
 
 var numRe = regexp.MustCompile(`^[0-9]+$`)
 
-// compareVersions orders x.y.z releases, treating any prerelease suffix as
-// lower than the matching final release.
 func compareVersions(a, b string) int {
 	aCore, aPre, _ := strings.Cut(a, "-")
 	bCore, bPre, _ := strings.Cut(b, "-")
@@ -476,19 +375,13 @@ func sign(n int) int {
 	return 0
 }
 
-// ------------------------------------------------------------- metadata
-
-func fetchReleaseMetadata(cfg *Config, version, tag string) (*releaseDoc, error) {
-	if cfg.Source.MetadataVersionURL != "" {
-		url := expand(cfg.Source.MetadataVersionURL, map[string]string{"version": version})
-		var doc releaseDoc
-		if err := getJSON(url, &doc); err == nil && len(doc.Assets) > 0 {
-			info("metadata from releases.openai.com (%d assets)", len(doc.Assets))
-			return &doc, nil
-		}
-	}
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", cfg.Source.Owner, cfg.Source.Repo, tag)
+func fetchReleaseMetadata(version, tag string) (*releaseDoc, error) {
 	var doc releaseDoc
+	if err := getJSON(fmt.Sprintf(metadataVersionURL, version), &doc); err == nil && len(doc.Assets) > 0 {
+		info("metadata from releases.openai.com (%d assets)", len(doc.Assets))
+		return &doc, nil
+	}
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", githubOwner, githubRepo, tag)
 	if err := getJSON(url, &doc); err != nil {
 		return nil, fmt.Errorf("fetching release metadata for %s: %w", tag, err)
 	}
@@ -496,8 +389,8 @@ func fetchReleaseMetadata(cfg *Config, version, tag string) (*releaseDoc, error)
 	return &doc, nil
 }
 
-func fetchGitHubRelease(cfg *Config, tag string) (*releaseDoc, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", cfg.Source.Owner, cfg.Source.Repo, tag)
+func fetchGitHubRelease(tag string) (*releaseDoc, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", githubOwner, githubRepo, tag)
 	var doc releaseDoc
 	if err := getJSON(url, &doc); err != nil {
 		return nil, err
@@ -505,21 +398,6 @@ func fetchGitHubRelease(cfg *Config, tag string) (*releaseDoc, error) {
 	return &doc, nil
 }
 
-// ------------------------------------------------------------ packaging
-
-// The package installed here is built locally and never published.
-//
-// A winget package installs exactly one archive per architecture and places
-// only the files inside it, and the Codex release splits binaries that have to
-// end up in one directory: codex-<target>.exe.zip carries codex.exe alongside
-// codex-command-runner.exe and codex-windows-sandbox-setup.exe, while
-// codex-code-mode-host.exe ships as its own asset even though codex resolves it
-// next to its own executable (codex-rs/install-context). Merging them is what
-// lets one winget package own every file, so uninstall takes all of them away.
-//
-// Each source asset is checked against the sha256 in the release metadata. The
-// merged archive is this tool's own output, so its InstallerSha256 is read back
-// off the finished file.
 var downloadClient = &http.Client{Timeout: 300 * time.Second}
 
 var digestRe = regexp.MustCompile(`^sha256:([0-9a-fA-F]{64})$`)
@@ -531,23 +409,21 @@ type localPackage struct {
 	Nested []nestedFile
 }
 
-// buildPackage produces the archive the manifest describes, reusing the one a
-// previous run left in dist when it is still intact.
-func buildPackage(repoRoot string, cfg *Config, arch ArchSpec, version, tag string, force bool) (localPackage, error) {
+func buildPackage(repoRoot string, arch ArchSpec, version, tag string, force bool) (localPackage, error) {
 	distDir := filepath.Join(repoRoot, "dist", version)
-	dest := filepath.Join(distDir, arch.Asset)
+	dest := filepath.Join(distDir, arch.installerAsset())
 
 	pkg, err := existingPackage(dest, arch, force)
 	if err != nil {
 		return localPackage{}, err
 	}
 	if pkg.Path == "" {
-		meta, err := fetchReleaseMetadata(cfg, version, tag)
+		meta, err := fetchReleaseMetadata(version, tag)
 		if err != nil {
 			return localPackage{}, err
 		}
 		step("Building the %s archive", arch.Architecture)
-		if pkg, err = repack(cfg, arch, tag, meta, distDir); err != nil {
+		if pkg, err = repack(arch, tag, meta, distDir); err != nil {
 			return localPackage{}, err
 		}
 	} else {
@@ -557,11 +433,6 @@ func buildPackage(repoRoot string, cfg *Config, arch ArchSpec, version, tag stri
 	return pkg, nil
 }
 
-// existingPackage returns the archive a previous run left in dist so that
-// reinstalling a version does not download it again. It reports an empty
-// localPackage when there is nothing usable to reuse. Being this tool's own
-// output, the archive has no upstream digest to check against; it is re-read
-// and re-hashed rather than trusted.
 func existingPackage(path string, arch ArchSpec, force bool) (localPackage, error) {
 	if force {
 		return localPackage{}, nil
@@ -589,17 +460,19 @@ func existingPackage(path string, arch ArchSpec, force bool) (localPackage, erro
 	return localPackage{Path: path, Sha256: sum, Nested: nested}, nil
 }
 
-// repack writes a single archive holding the installer asset's entries plus the
-// bundled assets, each renamed to the name codex expects to find. Entries are
-// copied in their already-compressed form, so this never recompresses ~100MB.
-func repack(cfg *Config, arch ArchSpec, tag string, meta *releaseDoc, destDir string) (localPackage, error) {
+func repack(arch ArchSpec, tag string, meta *releaseDoc, destDir string) (localPackage, error) {
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return localPackage{}, err
 	}
 
-	// The installer asset first, keeping its entry names, then each bundled
-	// asset renamed on the way in.
-	sources := append([]BundledAsset{{Asset: arch.Asset}}, arch.BundledAssets...)
+	sources := []archiveSource{
+		{Asset: arch.installerAsset()},
+		{
+			Asset:  arch.codeModeAsset(),
+			Entry:  strings.TrimSuffix(arch.codeModeAsset(), ".zip"),
+			PackAs: "codex-code-mode-host.exe",
+		},
+	}
 	archives := make([]*zip.ReadCloser, 0, len(sources))
 	defer func() {
 		for _, a := range archives {
@@ -607,7 +480,7 @@ func repack(cfg *Config, arch ArchSpec, tag string, meta *releaseDoc, destDir st
 		}
 	}()
 
-	dest := filepath.Join(destDir, arch.Asset)
+	dest := filepath.Join(destDir, arch.installerAsset())
 	out, err := os.Create(dest)
 	if err != nil {
 		return localPackage{}, err
@@ -617,7 +490,7 @@ func repack(cfg *Config, arch ArchSpec, tag string, meta *releaseDoc, destDir st
 
 	names := make([]string, 0, 8)
 	for _, src := range sources {
-		local, err := fetchAsset(cfg, src.Asset, tag, meta)
+		local, err := fetchAsset(src.Asset, tag, meta)
 		if err != nil {
 			return localPackage{}, err
 		}
@@ -653,11 +526,8 @@ func repack(cfg *Config, arch ArchSpec, tag string, meta *releaseDoc, destDir st
 	return localPackage{Path: dest, Sha256: sum, Nested: nested}, nil
 }
 
-// copyEntries copies entries from one source archive into the package being
-// built. A source with no EntryPattern contributes every file under its own
-// name; one with a pattern contributes just the matching entry, renamed.
-func copyEntries(zw *zip.Writer, zr *zip.ReadCloser, src BundledAsset) ([]string, error) {
-	if src.EntryPattern == "" {
+func copyEntries(zw *zip.Writer, zr *zip.ReadCloser, src archiveSource) ([]string, error) {
+	if src.Entry == "" {
 		names := make([]string, 0, len(zr.File))
 		for _, f := range zr.File {
 			if f.FileInfo().IsDir() {
@@ -674,12 +544,8 @@ func copyEntries(zw *zip.Writer, zr *zip.ReadCloser, src BundledAsset) ([]string
 		return names, nil
 	}
 
-	re, err := regexp.Compile(src.EntryPattern)
-	if err != nil {
-		return nil, fmt.Errorf("bad entryPattern: %w", err)
-	}
 	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || !re.MatchString(path.Base(f.Name)) {
+		if f.FileInfo().IsDir() || path.Base(f.Name) != src.Entry {
 			continue
 		}
 		header := f.FileHeader
@@ -697,36 +563,29 @@ func copyEntries(zw *zip.Writer, zr *zip.ReadCloser, src BundledAsset) ([]string
 		}
 		return []string{src.PackAs}, nil
 	}
-	return nil, fmt.Errorf("no entry matched %q", src.EntryPattern)
+	return nil, fmt.Errorf("no entry matched %q", src.Entry)
 }
 
 func nestedFiles(names []string, arch ArchSpec) ([]nestedFile, error) {
-	aliasRe, err := regexp.Compile(arch.AliasEntryPattern)
-	if err != nil {
-		return nil, fmt.Errorf("bad aliasEntryPattern: %w", err)
-	}
 	sort.Strings(names)
 	nested := make([]nestedFile, 0, len(names))
 	aliased := false
 	for _, n := range names {
 		nf := nestedFile{RelativeFilePath: n}
-		if aliasRe.MatchString(n) {
-			nf.PortableCommandAlias = arch.PortableCommandAlias
+		if n == arch.installerEntry() {
+			nf.PortableCommandAlias = "codex"
 			aliased = true
 		}
 		nested = append(nested, nf)
 	}
 	if !aliased {
-		return nil, fmt.Errorf("no entry matched aliasEntryPattern %q (entries: %s)",
-			arch.AliasEntryPattern, strings.Join(names, ", "))
+		return nil, fmt.Errorf("installer entry %q not found (entries: %s)",
+			arch.installerEntry(), strings.Join(names, ", "))
 	}
 	return nested, nil
 }
 
-// fetchAsset downloads a release asset to a temp file and checks it against the
-// digest in the release metadata, the same value the published manifest's
-// InstallerSha256 carries. The caller removes the file.
-func fetchAsset(cfg *Config, name, tag string, meta *releaseDoc) (string, error) {
+func fetchAsset(name, tag string, meta *releaseDoc) (string, error) {
 	a, ok := meta.findAsset(name)
 	if !ok {
 		return "", fmt.Errorf("asset %q not found in the release", name)
@@ -736,9 +595,7 @@ func fetchAsset(cfg *Config, name, tag string, meta *releaseDoc) (string, error)
 		return "", fmt.Errorf("asset %q has no usable sha256 digest (got %q)", name, a.Digest)
 	}
 	want := strings.ToUpper(m[1])
-	url := expand(cfg.Source.DownloadURLPattern, map[string]string{
-		"owner": cfg.Source.Owner, "repo": cfg.Source.Repo, "tag": tag, "asset": name,
-	})
+	url := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", githubOwner, githubRepo, tag, name)
 
 	resp, err := downloadClient.Get(url)
 	if err != nil {
@@ -783,9 +640,6 @@ func sha256File(path string) (string, error) {
 	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
 }
 
-// serveLoopback serves dir on a loopback port for as long as the returned stop
-// function has not been called. The port is fixed rather than kernel-assigned so
-// that the InstallerUrl written into the manifest stays the same on every run.
 func serveLoopback(dir string, port int) (func(), error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
@@ -796,19 +650,23 @@ func serveLoopback(dir string, port int) (func(), error) {
 	return func() { srv.Close() }, nil
 }
 
-// hostArch picks the ArchSpec for the machine doing the installing, the only
-// one a local install needs.
-func hostArch(cfg *Config) (ArchSpec, bool) {
-	want := map[string]string{"amd64": "x64", "arm64": "arm64", "386": "x86"}[runtime.GOARCH]
-	for _, a := range cfg.Installer.Architectures {
-		if a.Architecture == want {
-			return a, true
-		}
+func hostArch() (ArchSpec, bool) {
+	switch runtime.GOARCH {
+	case "amd64":
+		return ArchSpec{
+			Architecture: "x64",
+			Target:       "x86_64-pc-windows-msvc",
+			Dependencies: []string{"BurntSushi.ripgrep.MSVC", "Microsoft.VCRedist.2015+.x64"},
+		}, true
+	case "arm64":
+		return ArchSpec{
+			Architecture: "arm64",
+			Target:       "aarch64-pc-windows-msvc",
+			Dependencies: []string{"BurntSushi.ripgrep.MSVC", "Microsoft.VCRedist.2015+.arm64"},
+		}, true
 	}
 	return ArchSpec{}, false
 }
-
-// -------------------------------------------------------------- rendering
 
 func render(tmplPath string, data manifestData) (string, error) {
 	raw, err := os.ReadFile(tmplPath)
@@ -833,42 +691,16 @@ func render(tmplPath string, data manifestData) (string, error) {
 	return out, nil
 }
 
-// yamlScalar emits a plain scalar where that is unambiguous and a single-quoted
-// one otherwise, so values like "OpenAI, Inc." stay readable.
 func yamlScalar(s string) string {
-	if s == "" {
-		return "''"
-	}
-	needsQuote := strings.ContainsAny(s, "\n\"'#") ||
-		strings.Contains(s, ": ") ||
-		strings.HasSuffix(s, ":") ||
-		strings.TrimSpace(s) != s ||
-		strings.ContainsAny(s[:1], "-?:,[]{}&*!|>%@`")
-	switch strings.ToLower(s) {
-	case "true", "false", "yes", "no", "on", "off", "null", "~":
-		needsQuote = true
-	}
-	if !needsQuote {
-		return s
-	}
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
 }
 
 func indent(n int, s string) string {
 	pad := strings.Repeat(" ", n)
-	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
-	for i, l := range lines {
-		if strings.TrimSpace(l) == "" {
-			lines[i] = ""
-			continue
-		}
-		lines[i] = pad + l
-	}
-	return strings.Join(lines, "\n")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return pad + strings.ReplaceAll(s, "\n", "\n"+pad)
 }
 
-// cleanNotes makes a GitHub release body safe for a YAML block scalar and keeps
-// it inside the schema's length limit.
 func cleanNotes(body string, max int) string {
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	body = strings.ReplaceAll(body, "\t", "    ")
@@ -887,41 +719,12 @@ func cleanNotes(body string, max int) string {
 	return strings.TrimRight(out, "\n") + "\n\n(release notes truncated)"
 }
 
-// ----------------------------------------------------------------- utils
-
-func loadConfig(path string) (*Config, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading %s: %w", definitionFile, err)
-	}
-	var cfg Config
-	if err := json.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("parsing %s: %w", definitionFile, err)
-	}
-	if cfg.PackageIdentifier == "" {
-		return nil, errors.New("packageIdentifier is required")
-	}
-	if len(cfg.Installer.Architectures) == 0 {
-		return nil, errors.New("at least one installer.architectures entry is required")
-	}
-	return &cfg, nil
-}
-
-// manifestDir mirrors the winget-pkgs layout: manifests/<first letter>/<Publisher>/<Package>/<version>.
 func manifestDir(root, identifier, version string) string {
 	parts := strings.Split(identifier, ".")
 	segs := []string{root, strings.ToLower(identifier[:1])}
 	segs = append(segs, parts...)
 	segs = append(segs, version)
 	return filepath.Join(segs...)
-}
-
-func expand(pattern string, vars map[string]string) string {
-	out := pattern
-	for k, v := range vars {
-		out = strings.ReplaceAll(out, "{"+k+"}", v)
-	}
-	return out
 }
 
 func getJSON(url string, v any) error {
@@ -970,12 +773,12 @@ func findRepoRoot() (string, error) {
 	if root, ok := ascendTo(wd); ok {
 		return root, nil
 	}
-	return "", fmt.Errorf("could not locate the repo root (no %s found in any parent)", definitionFile)
+	return "", fmt.Errorf("could not locate the repo root (no %s found in any parent)", repoMarker)
 }
 
 func ascendTo(dir string) (string, bool) {
 	for {
-		if _, err := os.Stat(filepath.Join(dir, definitionFile)); err == nil {
+		if _, err := os.Stat(filepath.Join(dir, repoMarker)); err == nil {
 			return dir, true
 		}
 		parent := filepath.Dir(dir)

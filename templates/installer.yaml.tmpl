@@ -2,12 +2,10 @@
 
 PackageIdentifier: {{.PackageIdentifier}}
 PackageVersion: {{y .PackageVersion}}
-InstallerType: {{.InstallerType}}
-NestedInstallerType: {{.NestedInstallerType}}
+InstallerType: zip
+NestedInstallerType: portable
 Commands:
-{{- range .Commands}}
-- {{y .}}
-{{- end}}
+- codex
 {{- if .ReleaseDate}}
 ReleaseDate: {{.ReleaseDate}}
 {{- end}}

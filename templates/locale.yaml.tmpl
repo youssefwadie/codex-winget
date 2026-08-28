@@ -2,23 +2,25 @@
 
 PackageIdentifier: {{.PackageIdentifier}}
 PackageVersion: {{y .PackageVersion}}
-PackageLocale: {{.PackageLocale}}
-Publisher: {{y .Publisher}}
-PublisherUrl: {{.PublisherUrl}}
-PublisherSupportUrl: {{.PublisherSupportUrl}}
-Author: {{y .Author}}
-PackageName: {{y .PackageName}}
-PackageUrl: {{.PackageUrl}}
-License: {{y .License}}
-LicenseUrl: {{.LicenseUrl}}
-Copyright: {{y .Copyright}}
-CopyrightUrl: {{.CopyrightUrl}}
-ShortDescription: {{y .ShortDescription}}
-Moniker: {{y .Moniker}}
+PackageLocale: {{.DefaultLocale}}
+Publisher: 'OpenAI, Inc.'
+PublisherUrl: https://github.com/openai
+PublisherSupportUrl: https://github.com/openai/codex/issues
+Author: 'OpenAI, Inc.'
+PackageName: 'Codex CLI'
+PackageUrl: https://github.com/openai/codex
+License: Apache-2.0
+LicenseUrl: https://github.com/openai/codex/blob/HEAD/LICENSE
+Copyright: 'Copyright 2025 OpenAI'
+CopyrightUrl: https://github.com/openai/codex/blob/HEAD/NOTICE
+ShortDescription: 'Codex CLI is an open-source local coding agent that runs in your terminal, letting you write, edit, and understand code without leaving the command line.'
+Moniker: codex
 Tags:
-{{- range .Tags}}
-- {{y .}}
-{{- end}}
+- agent
+- ai
+- cli
+- llm
+- openai
 {{- if .ReleaseNotes}}
 ReleaseNotes: |-
 {{indent 2 .ReleaseNotes}}
