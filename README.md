@@ -57,11 +57,20 @@ Existing packages in `dist/` are reused unless `-force` is set.
 
 ## How it works
 
+The package is built the way the official
+[`install.ps1`](https://chatgpt.com/codex/install.ps1) installs Codex:
+
 1. Reads release metadata from `releases.openai.com`, with GitHub as fallback.
-2. Downloads the assets for the current architecture and verifies their SHA-256
-   digests.
-3. Combines the required executables into one archive.
-4. Generates and validates a manifest from that archive.
+2. Downloads `codex-package-<target>.tar.gz` and verifies it against
+   `codex-package_SHA256SUMS`. Releases without that package use the platform
+   npm package instead. Downloads that fail or do not match are retried from
+   GitHub Releases.
+3. Unpacks the release in the installer's layout (`bin\`, `codex-path\`,
+   `codex-resources\`), checks that `bin\codex.exe --version` reports the
+   expected version, and repacks it as a zip. The layout is kept whole because
+   the app-server daemon refuses packages with missing files, including
+   `codex-path\rg.exe`.
+4. Generates and validates a manifest that exposes `bin\codex.exe` as `codex`.
 5. Serves the archive on loopback while WinGet installs it.
 
 The generated archive and manifests are local build artifacts and are not

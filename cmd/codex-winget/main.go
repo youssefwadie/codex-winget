@@ -1,8 +1,13 @@
 // Command codex-winget builds and locally installs a WinGet package for Codex.
+//
+// Release resolution, asset selection, download verification and the package
+// layout follow the official installer at https://chatgpt.com/codex/install.ps1.
 package main
 
 import (
+	"archive/tar"
 	"archive/zip"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -33,33 +38,102 @@ const (
 	githubOwner           = "openai"
 	githubRepo            = "codex"
 	tagPrefix             = "rust-v"
-	metadataLatestURL     = "https://releases.openai.com/codex/channels/latest"
-	metadataVersionURL    = "https://releases.openai.com/codex/releases/%s/release.json"
+	releasesBaseURL       = "https://releases.openai.com/codex"
+	checksumAsset         = "codex-package_SHA256SUMS"
 	releaseNotesMaxLength = 9800
 )
 
 type ArchSpec struct {
 	Architecture string
 	Target       string
+	NpmTag       string
 	Dependencies []string
 }
 
-func (a ArchSpec) installerAsset() string {
-	return "codex-" + a.Target + ".exe.zip"
+func (a ArchSpec) packageAsset() string {
+	return "codex-package-" + a.Target + ".tar.gz"
 }
 
-func (a ArchSpec) installerEntry() string {
-	return strings.TrimSuffix(a.installerAsset(), ".zip")
+func (a ArchSpec) npmAsset(version string) string {
+	return "codex-npm-" + a.NpmTag + "-" + version + ".tgz"
 }
 
-func (a ArchSpec) codeModeAsset() string {
-	return "codex-code-mode-host-" + a.Target + ".exe.zip"
+func (a ArchSpec) archiveName() string {
+	return "codex-package-" + a.Target + ".zip"
 }
 
-type archiveSource struct {
-	Asset  string
-	Entry  string
-	PackAs string
+// packageLayout is one of the release layouts install.ps1 installs.
+type packageLayout struct {
+	Name       string
+	Entrypoint string
+	Required   []string
+	// Files maps archive entries to package paths. When nil, entries keep
+	// their own paths.
+	Files map[string]string
+}
+
+// codexPackageLayout is the layout of codex-package-<target>.tar.gz. Codex
+// finds codex-package.json and codex-resources/ from bin/codex.exe, even when
+// it is launched through the WinGet command alias. The app-server daemon
+// refuses packages that lack any of the required files.
+var codexPackageLayout = packageLayout{
+	Name:       "codex package",
+	Entrypoint: "bin/codex.exe",
+	Required: []string{
+		"codex-package.json",
+		"bin/codex.exe",
+		"bin/codex-code-mode-host.exe",
+		"codex-path/rg.exe",
+		"codex-resources/codex-command-runner.exe",
+		"codex-resources/codex-windows-sandbox-setup.exe",
+	},
+}
+
+// legacyNpmLayout is the layout install.ps1 builds from
+// codex-npm-<tag>-<version>.tgz for releases without a codex package.
+func legacyNpmLayout(target string) packageLayout {
+	vendor := "package/vendor/" + target + "/"
+	return packageLayout{
+		Name:       "legacy npm package",
+		Entrypoint: "codex.exe",
+		Required: []string{
+			"codex.exe",
+			"codex-resources/codex-command-runner.exe",
+			"codex-resources/codex-windows-sandbox-setup.exe",
+			"codex-resources/rg.exe",
+		},
+		Files: map[string]string{
+			vendor + "codex/codex.exe":                       "codex.exe",
+			vendor + "codex/codex-command-runner.exe":        "codex-resources/codex-command-runner.exe",
+			vendor + "codex/codex-windows-sandbox-setup.exe": "codex-resources/codex-windows-sandbox-setup.exe",
+			vendor + "path/rg.exe":                           "codex-resources/rg.exe",
+		},
+	}
+}
+
+func (l packageLayout) packPath(entry string) (string, bool) {
+	if l.Files == nil {
+		return entry, true
+	}
+	p, ok := l.Files[entry]
+	return p, ok
+}
+
+func (l packageLayout) checkComplete(names []string) error {
+	have := make(map[string]bool, len(names))
+	for _, n := range names {
+		have[n] = true
+	}
+	var missing []string
+	for _, r := range l.Required {
+		if !have[r] {
+			missing = append(missing, r)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s is missing %s", l.Name, strings.Join(missing, ", "))
+	}
+	return nil
 }
 
 type releaseDoc struct {
@@ -70,8 +144,9 @@ type releaseDoc struct {
 }
 
 type asset struct {
-	Name   string `json:"name"`
-	Digest string `json:"digest"`
+	Name               string `json:"name"`
+	Digest             string `json:"digest"`
+	BrowserDownloadURL string `json:"browser_download_url"`
 }
 
 func (r *releaseDoc) findAsset(name string) (*asset, bool) {
@@ -81,6 +156,80 @@ func (r *releaseDoc) findAsset(name string) (*asset, bool) {
 		}
 	}
 	return nil, false
+}
+
+const (
+	sourceReleases = "releases.openai.com"
+	sourceGitHub   = "GitHub"
+)
+
+type codexRelease struct {
+	Version string
+	Source  string
+	Doc     *releaseDoc
+}
+
+func (r *codexRelease) tag() string { return tagPrefix + r.Version }
+
+type assetSource struct {
+	Name        string
+	URL         string
+	FallbackURL string
+	Sha256      string
+}
+
+// asset reports where to download name from and its expected digest. Assets
+// listed by releases.openai.com fall back to GitHub Releases.
+func (r *codexRelease) asset(name string) (assetSource, bool, error) {
+	a, ok := r.Doc.findAsset(name)
+	if !ok {
+		return assetSource{}, false, nil
+	}
+	m := digestRe.FindStringSubmatch(a.Digest)
+	if m == nil {
+		return assetSource{}, false, fmt.Errorf("asset %q has no usable sha256 digest (got %q)", name, a.Digest)
+	}
+	src := assetSource{Name: name, URL: a.BrowserDownloadURL, Sha256: strings.ToLower(m[1])}
+	github := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", githubOwner, githubRepo, r.tag(), name)
+	switch {
+	case r.Source == sourceReleases:
+		src.URL = fmt.Sprintf("%s/releases/%s/%s", releasesBaseURL, r.Version, name)
+		src.FallbackURL = github
+	case src.URL == "":
+		src.URL = github
+	}
+	return src, true, nil
+}
+
+type assetSelection struct {
+	Layout   packageLayout
+	Package  assetSource
+	Checksum *assetSource
+}
+
+// selectAssets prefers the codex package and its checksum file, and falls
+// back to the platform npm package.
+func selectAssets(release *codexRelease, arch ArchSpec) (*assetSelection, error) {
+	pkg, hasPkg, err := release.asset(arch.packageAsset())
+	if err != nil {
+		return nil, err
+	}
+	sums, hasSums, err := release.asset(checksumAsset)
+	if err != nil {
+		return nil, err
+	}
+	if hasPkg && hasSums {
+		return &assetSelection{Layout: codexPackageLayout, Package: pkg, Checksum: &sums}, nil
+	}
+
+	npm, ok, err := release.asset(arch.npmAsset(release.Version))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("no Codex package or platform npm assets found for Codex %s", release.Version)
+	}
+	return &assetSelection{Layout: legacyNpmLayout(arch.Target), Package: npm}, nil
 }
 
 type manifestData struct {
@@ -156,26 +305,25 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 
 	step(packageIdentifier)
 
-	resolved, err := resolveVersion(version, channel)
-	if err != nil {
-		return err
-	}
-	tag := tagPrefix + resolved
-	info("version %s (tag %s)", resolved, tag)
-
 	arch, ok := hostArch()
 	if !ok {
 		return fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
 	}
 
-	pkg, err := buildPackage(repoRoot, arch, resolved, tag, force)
+	release, err := resolveRelease(version, channel, arch)
 	if err != nil {
 		return err
 	}
-	pkg.URL = fmt.Sprintf("http://127.0.0.1:%d/%s", port, arch.installerAsset())
+	info("version %s (tag %s) from %s", release.Version, release.tag(), release.Source)
 
-	outDir := manifestDir(outRoot, packageIdentifier, resolved)
-	if err := generate(repoRoot, arch, resolved, tag, outDir, pkg); err != nil {
+	pkg, err := buildPackage(repoRoot, arch, release, force)
+	if err != nil {
+		return err
+	}
+	pkg.URL = fmt.Sprintf("http://127.0.0.1:%d/%s", port, arch.archiveName())
+
+	outDir := manifestDir(outRoot, packageIdentifier, release.Version)
+	if err := generate(repoRoot, arch, release, outDir, pkg); err != nil {
 		return err
 	}
 
@@ -187,7 +335,7 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 	}
 
 	if pkgOnly {
-		fmt.Printf("\nBuilt, not installed. Install it with:\n  go run ./cmd/codex-winget -version %s\n", resolved)
+		fmt.Printf("\nBuilt, not installed. Install it with:\n  go run ./cmd/codex-winget -version %s\n", release.Version)
 		return nil
 	}
 
@@ -202,22 +350,27 @@ func run(version, channel, outRoot string, pkgOnly, noValidate, force bool, port
 		"--accept-package-agreements", "--accept-source-agreements"); err != nil {
 		return fmt.Errorf("install failed: %w", err)
 	}
-	step("Installed %s %s", packageIdentifier, resolved)
+	step("Installed %s %s", packageIdentifier, release.Version)
 	return nil
 }
 
-func generate(repoRoot string, arch ArchSpec, resolved, tag, outDir string, pkg localPackage) error {
+func generate(repoRoot string, arch ArchSpec, release *codexRelease, outDir string, pkg localPackage) error {
+	notes := release
+	var err error
+	if release.Source != sourceGitHub {
+		notes, err = releaseFromGitHub(release.Version)
+	}
 	releaseDate, releaseNotes := "", ""
-	if ghRelease, ghErr := fetchGitHubRelease(tag); ghErr != nil {
-		info("release date and notes unavailable (%v); continuing without them", ghErr)
+	if err != nil {
+		info("release date and notes unavailable (%v); continuing without them", err)
 	} else {
-		releaseDate = isoDate(ghRelease.PublishedAt)
-		releaseNotes = cleanNotes(ghRelease.Body, releaseNotesMaxLength)
+		releaseDate = isoDate(notes.Doc.PublishedAt)
+		releaseNotes = cleanNotes(notes.Doc.Body, releaseNotesMaxLength)
 	}
 
 	data := manifestData{
 		PackageIdentifier: packageIdentifier,
-		PackageVersion:    resolved,
+		PackageVersion:    release.Version,
 		ManifestVersion:   manifestVersion,
 		DefaultLocale:     defaultLocale,
 		ReleaseDate:       releaseDate,
@@ -229,7 +382,7 @@ func generate(repoRoot string, arch ArchSpec, resolved, tag, outDir string, pkg 
 			Dependencies:         arch.Dependencies,
 		}},
 		ReleaseNotes:    releaseNotes,
-		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", githubOwner, githubRepo, tag),
+		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/%s/releases/tag/%s", githubOwner, githubRepo, release.tag()),
 	}
 
 	step("Writing manifests to %s", rel(repoRoot, outDir))
@@ -258,44 +411,113 @@ func writeManifests(repoRoot, outDir string, data manifestData) error {
 	return nil
 }
 
-func resolveVersion(want, channel string) (string, error) {
-	if want != "" && want != "latest" {
-		return strings.TrimPrefix(strings.TrimPrefix(want, "rust-v"), "v"), nil
+var releaseVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-alpha(?:\.[0-9]+){0,2}|-beta(?:\.[0-9]+)?)?$`)
+
+func normalizeVersion(v string) string {
+	if v == "" || v == "latest" {
+		return "latest"
 	}
-
-	stableOnly := channel != "any"
-
-	if stableOnly {
-		var doc releaseDoc
-		if err := getJSON(metadataLatestURL, &doc); err == nil && doc.TagName != "" {
-			if v, err := versionFromTag(doc.TagName); err == nil {
-				return v, checkStable(v)
-			}
-		}
-		info("vendor metadata unavailable; falling back to the GitHub API")
+	if s, ok := strings.CutPrefix(v, "rust-v"); ok {
+		return s
 	}
+	return strings.TrimPrefix(v, "v")
+}
 
-	if stableOnly {
-		var doc releaseDoc
-		url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", githubOwner, githubRepo)
-		if err := getJSON(url, &doc); err != nil {
-			return "", fmt.Errorf("resolving latest stable release: %w", err)
-		}
-		v, err := versionFromTag(doc.TagName)
+func validateVersion(v string) error {
+	if v != "latest" && !releaseVersionRe.MatchString(v) {
+		return fmt.Errorf("invalid Codex release version %q: expected latest or x.y.z[-alpha[.N[.M]]|-beta[.N]]", v)
+	}
+	return nil
+}
+
+// resolveRelease reads release metadata from releases.openai.com and falls
+// back to the GitHub API when that is unavailable or lacks usable assets.
+func resolveRelease(want, channel string, arch ArchSpec) (*codexRelease, error) {
+	version := normalizeVersion(want)
+	if err := validateVersion(version); err != nil {
+		return nil, err
+	}
+	if version == "latest" && channel == "any" {
+		v, err := newestGitHubVersion()
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		return v, checkStable(v)
+		version = v
 	}
 
+	release, err := releaseFromReleases(version, arch)
+	if err != nil {
+		info("releases.openai.com is unavailable (%v); falling back to GitHub Releases", err)
+		if release, err = releaseFromGitHub(version); err != nil {
+			return nil, err
+		}
+	}
+	if version == "latest" {
+		if err := checkStable(release.Version); err != nil {
+			return nil, err
+		}
+	}
+	return release, nil
+}
+
+func releaseFromReleases(version string, arch ArchSpec) (*codexRelease, error) {
+	url := releasesBaseURL + "/channels/latest"
+	if version != "latest" {
+		url = fmt.Sprintf("%s/releases/%s/release.json", releasesBaseURL, version)
+	}
+	var doc releaseDoc
+	if err := getJSON(url, &doc); err != nil {
+		return nil, err
+	}
+	resolved, err := releaseVersion(&doc)
+	if err != nil {
+		return nil, err
+	}
+	if version != "latest" && resolved != version {
+		return nil, fmt.Errorf("release metadata is for %s, not %s", resolved, version)
+	}
+	release := &codexRelease{Version: resolved, Source: sourceReleases, Doc: &doc}
+	if _, err := selectAssets(release, arch); err != nil {
+		return nil, err
+	}
+	return release, nil
+}
+
+func releaseFromGitHub(version string) (*codexRelease, error) {
+	url := githubAPI("releases/latest")
+	if version != "latest" {
+		url = githubAPI("releases/tags/" + tagPrefix + version)
+	}
+	var doc releaseDoc
+	if err := getJSON(url, &doc); err != nil {
+		return nil, fmt.Errorf("fetching GitHub release metadata for Codex %s (the GitHub API may be unavailable or rate limited): %w", version, err)
+	}
+	resolved := version
+	if version == "latest" {
+		var err error
+		if resolved, err = releaseVersion(&doc); err != nil {
+			return nil, err
+		}
+	}
+	return &codexRelease{Version: resolved, Source: sourceGitHub, Doc: &doc}, nil
+}
+
+func releaseVersion(doc *releaseDoc) (string, error) {
+	v, err := versionFromTag(doc.TagName)
+	if err != nil {
+		return "", err
+	}
+	return v, validateVersion(v)
+}
+
+func newestGitHubVersion() (string, error) {
 	var docs []releaseDoc
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases?per_page=100", githubOwner, githubRepo)
-	if err := getJSON(url, &docs); err != nil {
+	if err := getJSON(githubAPI("releases?per_page=100"), &docs); err != nil {
 		return "", fmt.Errorf("listing releases: %w", err)
 	}
 	versions := make([]string, 0, len(docs))
 	for _, d := range docs {
-		if v, err := versionFromTag(d.TagName); err == nil {
+		if v, err := releaseVersion(&d); err == nil {
 			versions = append(versions, v)
 		}
 	}
@@ -304,6 +526,10 @@ func resolveVersion(want, channel string) (string, error) {
 	}
 	sort.Slice(versions, func(i, j int) bool { return compareVersions(versions[i], versions[j]) < 0 })
 	return versions[len(versions)-1], nil
+}
+
+func githubAPI(p string) string {
+	return fmt.Sprintf("https://api.github.com/repos/%s/%s/%s", githubOwner, githubRepo, p)
 }
 
 var stableVersionRe = regexp.MustCompile(`^[0-9]+[.][0-9]+[.][0-9]+$`)
@@ -375,32 +601,12 @@ func sign(n int) int {
 	return 0
 }
 
-func fetchReleaseMetadata(version, tag string) (*releaseDoc, error) {
-	var doc releaseDoc
-	if err := getJSON(fmt.Sprintf(metadataVersionURL, version), &doc); err == nil && len(doc.Assets) > 0 {
-		info("metadata from releases.openai.com (%d assets)", len(doc.Assets))
-		return &doc, nil
-	}
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", githubOwner, githubRepo, tag)
-	if err := getJSON(url, &doc); err != nil {
-		return nil, fmt.Errorf("fetching release metadata for %s: %w", tag, err)
-	}
-	info("metadata from the GitHub API (%d assets)", len(doc.Assets))
-	return &doc, nil
-}
-
-func fetchGitHubRelease(tag string) (*releaseDoc, error) {
-	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/tags/%s", githubOwner, githubRepo, tag)
-	var doc releaseDoc
-	if err := getJSON(url, &doc); err != nil {
-		return nil, err
-	}
-	return &doc, nil
-}
-
 var downloadClient = &http.Client{Timeout: 300 * time.Second}
 
-var digestRe = regexp.MustCompile(`^sha256:([0-9a-fA-F]{64})$`)
+var (
+	digestRe    = regexp.MustCompile(`^sha256:([0-9a-fA-F]{64})$`)
+	hexDigestRe = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
 
 type localPackage struct {
 	Path   string
@@ -409,37 +615,35 @@ type localPackage struct {
 	Nested []nestedFile
 }
 
-func buildPackage(repoRoot string, arch ArchSpec, version, tag string, force bool) (localPackage, error) {
-	distDir := filepath.Join(repoRoot, "dist", version)
-	dest := filepath.Join(distDir, arch.installerAsset())
-
-	pkg, err := existingPackage(dest, arch, force)
+func buildPackage(repoRoot string, arch ArchSpec, release *codexRelease, force bool) (localPackage, error) {
+	sel, err := selectAssets(release, arch)
 	if err != nil {
 		return localPackage{}, err
 	}
-	if pkg.Path == "" {
-		meta, err := fetchReleaseMetadata(version, tag)
-		if err != nil {
-			return localPackage{}, err
-		}
-		step("Building the %s archive", arch.Architecture)
-		if pkg, err = repack(arch, tag, meta, distDir); err != nil {
-			return localPackage{}, err
-		}
-	} else {
-		step("Reusing the archive in %s", rel(repoRoot, distDir))
+	distDir := filepath.Join(repoRoot, "dist", release.Version)
+	dest := filepath.Join(distDir, arch.archiveName())
+
+	var pkg localPackage
+	reused := false
+	if !force {
+		pkg, reused = existingPackage(dest, sel.Layout)
 	}
-	info("%s  sha256 %s  %d files", rel(repoRoot, pkg.Path), pkg.Sha256[:16]+"...", len(pkg.Nested))
+	if reused {
+		step("Reusing the archive in %s", rel(repoRoot, distDir))
+	} else {
+		step("Building the %s archive from %s", arch.Architecture, sel.Package.Name)
+		if pkg, err = assemble(release, sel, dest); err != nil {
+			return localPackage{}, err
+		}
+	}
+	info("%s  sha256 %s  %d nested files", rel(repoRoot, pkg.Path), pkg.Sha256[:16]+"...", len(pkg.Nested))
 	return pkg, nil
 }
 
-func existingPackage(path string, arch ArchSpec, force bool) (localPackage, error) {
-	if force {
-		return localPackage{}, nil
-	}
+func existingPackage(path string, layout packageLayout) (localPackage, bool) {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
-		return localPackage{}, nil
+		return localPackage{}, false
 	}
 	names := make([]string, 0, len(zr.File))
 	for _, f := range zr.File {
@@ -449,182 +653,312 @@ func existingPackage(path string, arch ArchSpec, force bool) (localPackage, erro
 	}
 	zr.Close()
 
-	nested, err := nestedFiles(names, arch)
+	if layout.checkComplete(names) != nil {
+		return localPackage{}, false
+	}
+	nested, err := nestedFiles(names, layout)
 	if err != nil {
-		return localPackage{}, nil
+		return localPackage{}, false
 	}
 	sum, err := sha256File(path)
 	if err != nil {
-		return localPackage{}, err
+		return localPackage{}, false
 	}
-	return localPackage{Path: path, Sha256: sum, Nested: nested}, nil
+	return localPackage{Path: path, Sha256: sum, Nested: nested}, true
 }
 
-func repack(arch ArchSpec, tag string, meta *releaseDoc, destDir string) (localPackage, error) {
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return localPackage{}, err
-	}
-
-	sources := []archiveSource{
-		{Asset: arch.installerAsset()},
-		{
-			Asset:  arch.codeModeAsset(),
-			Entry:  strings.TrimSuffix(arch.codeModeAsset(), ".zip"),
-			PackAs: "codex-code-mode-host.exe",
-		},
-	}
-	archives := make([]*zip.ReadCloser, 0, len(sources))
-	defer func() {
-		for _, a := range archives {
-			a.Close()
-		}
-	}()
-
-	dest := filepath.Join(destDir, arch.installerAsset())
-	out, err := os.Create(dest)
+// assemble downloads and verifies the selected release archive, unpacks it in
+// the layout install.ps1 installs, checks the entrypoint's version, and
+// repacks it as the zip WinGet installs.
+func assemble(release *codexRelease, sel *assetSelection, dest string) (localPackage, error) {
+	tmp, err := os.MkdirTemp("", "codex-winget-*")
 	if err != nil {
 		return localPackage{}, err
 	}
-	defer out.Close()
-	zw := zip.NewWriter(out)
+	defer os.RemoveAll(tmp)
 
-	names := make([]string, 0, 8)
-	for _, src := range sources {
-		local, err := fetchAsset(src.Asset, tag, meta)
-		if err != nil {
+	want := sel.Package.Sha256
+	if sel.Checksum != nil {
+		sums := filepath.Join(tmp, checksumAsset)
+		listsPackage := func(p string) error {
+			_, err := sumsDigest(p, sel.Package.Name)
+			return err
+		}
+		if err := fetchVerified(release, *sel.Checksum, sel.Checksum.Sha256, sums, listsPackage); err != nil {
 			return localPackage{}, err
 		}
-		defer os.Remove(local)
-
-		zr, err := zip.OpenReader(local)
-		if err != nil {
-			return localPackage{}, fmt.Errorf("%s: %w", src.Asset, err)
+		if want, err = sumsDigest(sums, sel.Package.Name); err != nil {
+			return localPackage{}, err
 		}
-		archives = append(archives, zr)
-
-		added, err := copyEntries(zw, zr, src)
-		if err != nil {
-			return localPackage{}, fmt.Errorf("%s: %w", src.Asset, err)
-		}
-		names = append(names, added...)
 	}
-	if err := zw.Close(); err != nil {
-		return localPackage{}, err
-	}
-	if err := out.Close(); err != nil {
+	archive := filepath.Join(tmp, sel.Package.Name)
+	if err := fetchVerified(release, sel.Package, want, archive, nil); err != nil {
 		return localPackage{}, err
 	}
 
+	staging := filepath.Join(tmp, "package")
+	names, err := extractTarGz(archive, staging, sel.Layout.packPath)
+	if err != nil {
+		return localPackage{}, fmt.Errorf("%s: %w", sel.Package.Name, err)
+	}
+	if err := sel.Layout.checkComplete(names); err != nil {
+		return localPackage{}, fmt.Errorf("%s: %w", sel.Package.Name, err)
+	}
+	entrypoint := filepath.Join(staging, filepath.FromSlash(sel.Layout.Entrypoint))
+	got, err := binaryVersion(entrypoint)
+	if err != nil {
+		return localPackage{}, fmt.Errorf("%s --version: %w", sel.Layout.Entrypoint, err)
+	}
+	if got != release.Version {
+		return localPackage{}, fmt.Errorf("%s reports version %s, want %s", sel.Layout.Entrypoint, got, release.Version)
+	}
+	info("%s layout verified, %s reports %s", sel.Layout.Name, sel.Layout.Entrypoint, got)
+
+	if err := writeZip(staging, names, dest); err != nil {
+		return localPackage{}, err
+	}
 	sum, err := sha256File(dest)
 	if err != nil {
 		return localPackage{}, err
 	}
-	nested, err := nestedFiles(names, arch)
+	nested, err := nestedFiles(names, sel.Layout)
 	if err != nil {
 		return localPackage{}, err
 	}
 	return localPackage{Path: dest, Sha256: sum, Nested: nested}, nil
 }
 
-func copyEntries(zw *zip.Writer, zr *zip.ReadCloser, src archiveSource) ([]string, error) {
-	if src.Entry == "" {
-		names := make([]string, 0, len(zr.File))
-		for _, f := range zr.File {
-			if f.FileInfo().IsDir() {
-				continue
-			}
-			if err := zw.Copy(f); err != nil {
-				return nil, err
-			}
-			names = append(names, f.Name)
+// fetchVerified downloads src to dest and checks it against want. As in
+// install.ps1, a failed releases.openai.com download is retried from GitHub,
+// and a GitHub copy that does not match is checked against GitHub's digest.
+func fetchVerified(release *codexRelease, src assetSource, want, dest string, check func(string) error) error {
+	verify := func(want string) error {
+		got, err := sha256File(dest)
+		if err != nil {
+			return err
 		}
-		if len(names) == 0 {
-			return nil, errors.New("archive contains no files")
+		if !strings.EqualFold(got, want) {
+			return fmt.Errorf("%s: sha256 mismatch: got %s, want %s", src.Name, strings.ToLower(got), want)
 		}
-		return names, nil
+		if check != nil {
+			if err := check(dest); err != nil {
+				return err
+			}
+		}
+		if fi, err := os.Stat(dest); err == nil {
+			info("%-46s %6.1f MB  sha256 verified", src.Name, float64(fi.Size())/(1<<20))
+		}
+		return nil
 	}
 
-	for _, f := range zr.File {
-		if f.FileInfo().IsDir() || path.Base(f.Name) != src.Entry {
-			continue
-		}
-		header := f.FileHeader
-		header.Name = src.PackAs
-		dst, err := zw.CreateRaw(&header)
-		if err != nil {
-			return nil, err
-		}
-		raw, err := f.OpenRaw()
-		if err != nil {
-			return nil, err
-		}
-		if _, err := io.Copy(dst, raw); err != nil {
-			return nil, err
-		}
-		return []string{src.PackAs}, nil
+	err := download(src.URL, dest)
+	if err == nil {
+		err = verify(want)
 	}
-	return nil, fmt.Errorf("no entry matched %q", src.Entry)
+	if err == nil || src.FallbackURL == "" {
+		return err
+	}
+	info("could not download or verify %s (%v); retrying from GitHub Releases", src.URL, err)
+	if err := download(src.FallbackURL, dest); err != nil {
+		return err
+	}
+	if err := verify(want); err == nil {
+		return nil
+	}
+	github, err := releaseFromGitHub(release.Version)
+	if err != nil {
+		return err
+	}
+	ghSrc, ok, err := github.asset(src.Name)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("asset %q not found in the GitHub release", src.Name)
+	}
+	return verify(ghSrc.Sha256)
 }
 
-func nestedFiles(names []string, arch ArchSpec) ([]nestedFile, error) {
+func download(url, dest string) error {
+	resp, err := downloadClient.Get(url)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s returned %s", url, resp.Status)
+	}
+	return writeFile(dest, resp.Body)
+}
+
+// sumsDigest returns the digest a codex-package_SHA256SUMS file lists for asset.
+func sumsDigest(path, asset string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == asset && hexDigestRe.MatchString(fields[0]) {
+			return strings.ToLower(fields[0]), nil
+		}
+	}
+	return "", fmt.Errorf("%s lists no sha256 digest for %s", checksumAsset, asset)
+}
+
+// extractTarGz writes the regular files of a .tar.gz archive into dir, at the
+// paths packPath maps them to, and returns those paths sorted.
+func extractTarGz(archive, dir string, packPath func(string) (string, bool)) ([]string, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, err
+	}
+	defer gz.Close()
+
+	tr := tar.NewReader(gz)
+	seen := make(map[string]bool)
+	var names []string
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !h.FileInfo().Mode().IsRegular() {
+			continue
+		}
+		name, ok := packPath(path.Clean(h.Name))
+		if !ok {
+			continue
+		}
+		if !filepath.IsLocal(filepath.FromSlash(name)) {
+			return nil, fmt.Errorf("refusing to extract %q outside the package", h.Name)
+		}
+		dst := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return nil, err
+		}
+		if err := writeFile(dst, tr); err != nil {
+			return nil, err
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
 	sort.Strings(names)
-	nested := make([]nestedFile, 0, len(names))
+	return names, nil
+}
+
+func writeFile(dst string, r io.Reader) error {
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, r)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	return err
+}
+
+// writeZip packs the named files under dir into dest, replacing it only once
+// the new archive is complete.
+func writeZip(dir string, names []string, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	tmp := dest + ".tmp"
+	out, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+
+	zw := zip.NewWriter(out)
+	for _, name := range names {
+		if err := addZipFile(zw, dir, name); err != nil {
+			out.Close()
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dest)
+}
+
+func addZipFile(zw *zip.Writer, dir, name string) error {
+	f, err := os.Open(filepath.Join(dir, filepath.FromSlash(name)))
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	header, err := zip.FileInfoHeader(fi)
+	if err != nil {
+		return err
+	}
+	header.Name = name
+	header.Method = zip.Deflate
+	w, err := zw.CreateHeader(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(w, f)
+	return err
+}
+
+var versionOutputRe = regexp.MustCompile(`([0-9][0-9A-Za-z.+-]*)$`)
+
+func binaryVersion(exe string) (string, error) {
+	out, err := exec.Command(exe, "--version").Output()
+	if err != nil {
+		return "", err
+	}
+	m := versionOutputRe.FindStringSubmatch(strings.TrimSpace(string(out)))
+	if m == nil {
+		return "", fmt.Errorf("unrecognized output %q", strings.TrimSpace(string(out)))
+	}
+	return m[1], nil
+}
+
+// nestedFiles exposes the files next to the entrypoint, the directory
+// install.ps1 puts on PATH, and aliases the entrypoint as codex.
+func nestedFiles(names []string, layout packageLayout) ([]nestedFile, error) {
+	sort.Strings(names)
+	dir := path.Dir(layout.Entrypoint)
+	nested := make([]nestedFile, 0, 2)
 	aliased := false
 	for _, n := range names {
-		nf := nestedFile{RelativeFilePath: n}
-		if n == arch.installerEntry() {
+		if path.Dir(n) != dir {
+			continue
+		}
+		nf := nestedFile{RelativeFilePath: strings.ReplaceAll(n, "/", `\`)}
+		if n == layout.Entrypoint {
 			nf.PortableCommandAlias = "codex"
 			aliased = true
 		}
 		nested = append(nested, nf)
 	}
 	if !aliased {
-		return nil, fmt.Errorf("installer entry %q not found (entries: %s)",
-			arch.installerEntry(), strings.Join(names, ", "))
+		return nil, fmt.Errorf("entrypoint %q not found in the %s", layout.Entrypoint, layout.Name)
 	}
 	return nested, nil
-}
-
-func fetchAsset(name, tag string, meta *releaseDoc) (string, error) {
-	a, ok := meta.findAsset(name)
-	if !ok {
-		return "", fmt.Errorf("asset %q not found in the release", name)
-	}
-	m := digestRe.FindStringSubmatch(a.Digest)
-	if m == nil {
-		return "", fmt.Errorf("asset %q has no usable sha256 digest (got %q)", name, a.Digest)
-	}
-	want := strings.ToUpper(m[1])
-	url := fmt.Sprintf("https://github.com/%s/%s/releases/download/%s/%s", githubOwner, githubRepo, tag, name)
-
-	resp, err := downloadClient.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s returned %s", url, resp.Status)
-	}
-
-	f, err := os.CreateTemp("", "codex-winget-*.zip")
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), resp.Body)
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		os.Remove(f.Name())
-		return "", err
-	}
-	if got := strings.ToUpper(hex.EncodeToString(h.Sum(nil))); got != want {
-		os.Remove(f.Name())
-		return "", fmt.Errorf("%s: sha256 mismatch: got %s, release metadata says %s", name, got, want)
-	}
-	info("%-46s %6.1f MB  sha256 verified", name, float64(n)/(1<<20))
-	return f.Name(), nil
 }
 
 func sha256File(path string) (string, error) {
@@ -656,12 +990,14 @@ func hostArch() (ArchSpec, bool) {
 		return ArchSpec{
 			Architecture: "x64",
 			Target:       "x86_64-pc-windows-msvc",
+			NpmTag:       "win32-x64",
 			Dependencies: []string{"BurntSushi.ripgrep.MSVC", "Microsoft.VCRedist.2015+.x64"},
 		}, true
 	case "arm64":
 		return ArchSpec{
 			Architecture: "arm64",
 			Target:       "aarch64-pc-windows-msvc",
+			NpmTag:       "win32-arm64",
 			Dependencies: []string{"BurntSushi.ripgrep.MSVC", "Microsoft.VCRedist.2015+.arm64"},
 		}, true
 	}
@@ -740,6 +1076,9 @@ func getJSON(url string, v any) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+			return fmt.Errorf("GET %s: %s", url, resp.Status)
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
 		return fmt.Errorf("GET %s: %s: %s", url, resp.Status, strings.TrimSpace(string(body)))
 	}
