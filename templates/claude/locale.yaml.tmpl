@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.{{.ManifestVersion}}.schema.json
+
+PackageIdentifier: {{.PackageIdentifier}}
+PackageVersion: {{y .PackageVersion}}
+PackageLocale: {{.DefaultLocale}}
+Publisher: 'Anthropic PBC'
+PublisherUrl: https://www.anthropic.com
+PublisherSupportUrl: https://github.com/anthropics/claude-code/issues
+Author: 'Anthropic PBC'
+PackageName: 'Claude Code'
+PackageUrl: https://code.claude.com/docs/en/overview
+License: Proprietary
+LicenseUrl: https://github.com/anthropics/claude-code/blob/HEAD/LICENSE.md
+Copyright: '© Anthropic PBC. All rights reserved.'
+CopyrightUrl: https://www.anthropic.com/legal/commercial-terms
+ShortDescription: 'Claude Code is an agentic coding tool that lives in your terminal, understands your codebase, and helps you code faster through natural language commands.'
+Moniker: claudecode
+Tags:
+- agent
+- ai
+- claude
+- cli
+- llm
+{{- if .ReleaseNotes}}
+ReleaseNotes: |-
+{{indent 2 .ReleaseNotes}}
+{{- end}}
+{{- if .ReleaseNotesUrl}}
+ReleaseNotesUrl: {{.ReleaseNotesUrl}}
+{{- end}}
+ManifestType: defaultLocale
+ManifestVersion: {{.ManifestVersion}}

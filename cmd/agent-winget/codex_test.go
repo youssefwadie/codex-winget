@@ -94,11 +94,11 @@ func TestValidateVersion(t *testing.T) {
 func TestSelectAssets(t *testing.T) {
 	t.Parallel()
 
-	arch := ArchSpec{Target: "x86_64-pc-windows-msvc", NpmTag: "win32-x64"}
+	arch := codexArches["x64"]
 	digest := "sha256:" + strings.Repeat("ab", 32)
 	packageAssets := []asset{
 		{Name: "codex-package-x86_64-pc-windows-msvc.tar.gz", Digest: digest},
-		{Name: checksumAsset, Digest: digest},
+		{Name: codexChecksumAsset, Digest: digest},
 		{Name: "codex-npm-win32-x64-1.2.3.tgz", Digest: digest},
 	}
 
@@ -127,7 +127,7 @@ func TestSelectAssets(t *testing.T) {
 		t.Errorf("GitHub asset source = %+v, want a GitHub URL without fallback", sel.Package)
 	}
 
-	_, err = selectAssets(&codexRelease{Version: "1.2.3", Doc: &releaseDoc{Assets: []asset{{Name: checksumAsset, Digest: "none"}}}}, arch)
+	_, err = selectAssets(&codexRelease{Version: "1.2.3", Doc: &releaseDoc{Assets: []asset{{Name: codexChecksumAsset, Digest: "none"}}}}, arch)
 	if err == nil {
 		t.Error("selectAssets() accepted an asset without a sha256 digest")
 	}
@@ -136,7 +136,7 @@ func TestSelectAssets(t *testing.T) {
 func TestSumsDigest(t *testing.T) {
 	t.Parallel()
 
-	path := filepath.Join(t.TempDir(), checksumAsset)
+	path := filepath.Join(t.TempDir(), codexChecksumAsset)
 	sums := strings.Repeat("A", 64) + "  codex-package-x86_64-pc-windows-msvc.tar.gz.sigstore\n" +
 		strings.Repeat("B", 64) + "  codex-package-x86_64-pc-windows-msvc.tar.gz\r\n"
 	if err := os.WriteFile(path, []byte(sums), 0o644); err != nil {
@@ -278,103 +278,20 @@ func TestNestedFilesRequiresAlias(t *testing.T) {
 	}
 }
 
-func TestYAMLScalar(t *testing.T) {
+func TestCodexArches(t *testing.T) {
 	t.Parallel()
 
-	tests := map[string]string{
-		"codex":        "'codex'",
-		"OpenAI, Inc.": "'OpenAI, Inc.'",
-		"true":         "'true'",
-		"a: b":         "'a: b'",
-		"it's":         "'it''s'",
-		"":             "''",
-	}
-	for input, want := range tests {
-		if got := yamlScalar(input); got != want {
-			t.Errorf("yamlScalar(%q) = %q, want %q", input, got, want)
+	for _, name := range []string{"x64", "arm64"} {
+		arch, ok := codexArches[name]
+		if !ok {
+			t.Fatalf("no Codex build for %s", name)
 		}
-	}
-}
-
-func TestCleanNotes(t *testing.T) {
-	t.Parallel()
-
-	if got, want := cleanNotes("one  \r\n\ttwo\r\n", 0), "one\n    two"; got != want {
-		t.Errorf("cleanNotes() = %q, want %q", got, want)
-	}
-	if got, want := cleanNotes("first line\nsecond line\nthird line", 23), "first line\nsecond line\n\n(release notes truncated)"; got != want {
-		t.Errorf("cleanNotes() truncated = %q, want %q", got, want)
-	}
-}
-
-func TestManifestDir(t *testing.T) {
-	t.Parallel()
-
-	got := manifestDir("manifests", "OpenAI.Codex", "0.150.1")
-	want := filepath.Join("manifests", "o", "OpenAI", "Codex", "0.150.1")
-	if got != want {
-		t.Errorf("manifestDir() = %q, want %q", got, want)
-	}
-}
-
-func TestWriteManifests(t *testing.T) {
-	t.Parallel()
-
-	repoRoot, err := findRepoRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	data := manifestData{
-		PackageIdentifier: packageIdentifier,
-		PackageVersion:    "1.2.3",
-		ManifestVersion:   manifestVersion,
-		DefaultLocale:     defaultLocale,
-		ReleaseDate:       "2026-08-28",
-		Installers: []installerEntry{{
-			Architecture:    "x64",
-			InstallerUrl:    "http://127.0.0.1:8797/codex.zip",
-			InstallerSha256: strings.Repeat("A", 64),
-			NestedInstallerFiles: []nestedFile{{
-				RelativeFilePath:     "codex.exe",
-				PortableCommandAlias: "codex",
-			}},
-			Dependencies: []string{"Example.Dependency"},
-		}},
-	}
-	outDir := t.TempDir()
-	if err := writeManifests(repoRoot, outDir, data); err != nil {
-		t.Fatal(err)
-	}
-
-	assertFileContains(t, filepath.Join(outDir, "OpenAI.Codex.yaml"),
-		"PackageIdentifier: OpenAI.Codex",
-		"PackageVersion: '1.2.3'",
-		"DefaultLocale: en-US",
-	)
-	assertFileContains(t, filepath.Join(outDir, "OpenAI.Codex.installer.yaml"),
-		"InstallerType: zip",
-		"NestedInstallerType: portable",
-		"PortableCommandAlias: 'codex'",
-		"PackageIdentifier: Example.Dependency",
-	)
-	assertFileContains(t, filepath.Join(outDir, "OpenAI.Codex.locale.en-US.yaml"),
-		"PackageLocale: en-US",
-		"PackageName: 'Codex CLI'",
-	)
-}
-
-func TestHostArchitecture(t *testing.T) {
-	t.Parallel()
-
-	arch, ok := hostArch()
-	if !ok {
-		t.Skip("test host architecture is unsupported")
-	}
-	if arch.Target == "" || arch.NpmTag == "" {
-		t.Fatal("host architecture has incomplete asset names")
-	}
-	if len(arch.Dependencies) != 2 {
-		t.Errorf("host architecture has %d dependencies, want 2", len(arch.Dependencies))
+		if arch.Target == "" || arch.NpmTag == "" {
+			t.Errorf("%s has incomplete asset names", name)
+		}
+		if len(arch.Dependencies) != 2 {
+			t.Errorf("%s has %d dependencies, want 2", name, len(arch.Dependencies))
+		}
 	}
 }
 
@@ -404,17 +321,4 @@ func writeTarGz(t *testing.T, names ...string) string {
 		t.Fatal(err)
 	}
 	return path
-}
-
-func assertFileContains(t *testing.T, path string, values ...string) {
-	t.Helper()
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, value := range values {
-		if !strings.Contains(string(raw), value) {
-			t.Errorf("%s does not contain %q", filepath.Base(path), value)
-		}
-	}
 }

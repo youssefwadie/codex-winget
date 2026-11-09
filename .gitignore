@@ -11,6 +11,6 @@ profile.cov
 go.work
 go.work.sum
 .env
-/codex-winget
+/agent-winget
 dist/
 manifests/

@@ -2,22 +2,26 @@
 
 PackageIdentifier: {{.PackageIdentifier}}
 PackageVersion: {{y .PackageVersion}}
-InstallerType: zip
-NestedInstallerType: portable
+InstallerType: {{.InstallerType}}
+{{- if .NestedInstallerType}}
+NestedInstallerType: {{.NestedInstallerType}}
+{{- end}}
 Commands:
-- codex
+- {{.Command}}
 {{- if .ReleaseDate}}
 ReleaseDate: {{.ReleaseDate}}
 {{- end}}
 Installers:
 {{- range .Installers}}
 - Architecture: {{.Architecture}}
+  {{- if .NestedInstallerFiles}}
   NestedInstallerFiles:
   {{- range .NestedInstallerFiles}}
   - RelativeFilePath: {{y .RelativeFilePath}}
     {{- if .PortableCommandAlias}}
     PortableCommandAlias: {{y .PortableCommandAlias}}
     {{- end}}
+  {{- end}}
   {{- end}}
   InstallerUrl: {{.InstallerUrl}}
   InstallerSha256: {{.InstallerSha256}}
