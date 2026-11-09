@@ -9,6 +9,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -58,10 +60,11 @@ func findTool(name string) (tool, bool) {
 
 type buildRequest struct {
 	RepoRoot string
+	DistRoot string // dist/<tool>; each version goes in its own directory
 	Version  string // as given on the command line
 	Channel  string
 	Arch     string // WinGet architecture: x64 or arm64
-	Force    bool
+	Force    bool   // download or rebuild an installer already in DistRoot
 }
 
 // build is a resolved release and the installer WinGet installs it from.
@@ -70,9 +73,9 @@ type build struct {
 	InstallerType       string
 	NestedInstallerType string
 	Installer           installerEntry
-	// Archive is a locally built installer. When set, it is served on
-	// loopback during installation, and run sets Installer.InstallerUrl.
-	Archive string
+	// File is the verified installer in DistRoot. run serves it on loopback
+	// while WinGet installs it, and sets Installer.InstallerUrl to match.
+	File string
 
 	ReleaseDate     string
 	ReleaseNotes    string
@@ -137,8 +140,8 @@ func parseArgs(args []string, out io.Writer) (tool, options, error) {
 	fs.StringVar(&o.OutRoot, "out", "", "manifest output root (default <repo>/manifests)")
 	fs.BoolVar(&o.PkgOnly, "package", false, "build and validate the package without installing it")
 	fs.BoolVar(&o.NoValidate, "no-validate", false, "skip 'winget validate'")
-	fs.BoolVar(&o.Force, "force", false, "rebuild the archive even if this version was already built (codex)")
-	fs.IntVar(&o.Port, "port", 8797, "loopback port WinGet downloads a locally built archive from (codex)")
+	fs.BoolVar(&o.Force, "force", false, "download or rebuild the installer even if this version is already in dist/")
+	fs.IntVar(&o.Port, "port", 8797, "loopback port WinGet downloads the installer from")
 	fs.Usage = func() { usage(fs) }
 
 	fail := func(format string, a ...any) (tool, options, error) {
@@ -217,13 +220,18 @@ func run(t tool, o options) error {
 		return fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
 	}
 
-	b, err := t.Build(buildRequest{RepoRoot: repoRoot, Version: o.Version, Channel: o.Channel, Arch: arch, Force: o.Force})
+	b, err := t.Build(buildRequest{
+		RepoRoot: repoRoot,
+		DistRoot: filepath.Join(repoRoot, "dist", t.Name),
+		Version:  o.Version,
+		Channel:  o.Channel,
+		Arch:     arch,
+		Force:    o.Force,
+	})
 	if err != nil {
 		return err
 	}
-	if b.Archive != "" {
-		b.Installer.InstallerUrl = fmt.Sprintf("http://127.0.0.1:%d/%s", o.Port, filepath.Base(b.Archive))
-	}
+	b.Installer.InstallerUrl = fmt.Sprintf("http://127.0.0.1:%d/%s", o.Port, filepath.Base(b.File))
 
 	outDir := manifestDir(o.OutRoot, t.Identifier, b.Version)
 	data := manifestData{
@@ -250,13 +258,11 @@ func run(t tool, o options) error {
 		return nil
 	}
 
-	if b.Archive != "" {
-		stop, err := serveLoopback(filepath.Dir(b.Archive), o.Port)
-		if err != nil {
-			return err
-		}
-		defer stop()
+	stop, err := serveLoopback(filepath.Dir(b.File), o.Port)
+	if err != nil {
+		return err
 	}
+	defer stop()
 
 	step("Installing from %s", b.Installer.InstallerUrl)
 	if err := runCmd("winget", "install", "--manifest", outDir,
@@ -404,6 +410,69 @@ func getText(url string) (string, error) {
 	return string(body), err
 }
 
+// download saves url to dest with curl.exe, which ships with Windows and
+// shows the download's progress.
+func download(url, dest string) error {
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		return err
+	}
+	cmd := exec.Command("curl.exe", "--fail", "--location", "--progress-bar",
+		// Give up on a connection or transfer that stalls instead of hanging.
+		"--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60",
+		"--output", dest, url)
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("downloading %s: curl %w", url, err)
+	}
+	return nil
+}
+
+// verifySha256 checks the file at path against the hex digest want.
+func verifySha256(path, want string) error {
+	got, err := sha256File(path)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(got, want) {
+		return fmt.Errorf("%s: sha256 mismatch: got %s, want %s", filepath.Base(path), got, strings.ToUpper(want))
+	}
+	if fi, err := os.Stat(path); err == nil {
+		info("%-46s %6.1f MiB  sha256 verified", filepath.Base(path), mib(fi.Size()))
+	}
+	return nil
+}
+
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
+}
+
+// versionOutputRe matches the first version in --version output, which is
+// "codex-cli 0.167.0" for Codex and "2.1.319 (Claude Code)" for Claude Code.
+var versionOutputRe = regexp.MustCompile(`[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?`)
+
+// checkVersion checks that exe --version reports version want.
+func checkVersion(exe, want string) error {
+	name := filepath.Base(exe)
+	out, err := exec.Command(exe, "--version").Output()
+	if err != nil {
+		return fmt.Errorf("%s --version: %w", name, err)
+	}
+	if got := versionOutputRe.FindString(string(out)); got != want {
+		return fmt.Errorf("%s --version printed %q, want version %s", name, strings.TrimSpace(string(out)), want)
+	}
+	info("%s reports %s", name, want)
+	return nil
+}
+
 func isoDate(ts string) string {
 	t, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
@@ -466,3 +535,5 @@ func rel(root, path string) string {
 
 func step(format string, a ...any) { fmt.Printf("==> "+format+"\n", a...) }
 func info(format string, a ...any) { fmt.Printf("    "+format+"\n", a...) }
+
+func mib(n int64) float64 { return float64(n) / (1 << 20) }

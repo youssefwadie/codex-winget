@@ -4,7 +4,10 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,6 +46,91 @@ func TestParseArgs(t *testing.T) {
 
 	if _, _, err := parseArgs([]string{"-h"}, io.Discard); !errors.Is(err, flag.ErrHelp) {
 		t.Errorf("parseArgs(-h) error = %v, want flag.ErrHelp", err)
+	}
+}
+
+func TestDownload(t *testing.T) {
+	t.Parallel()
+
+	if _, err := exec.LookPath("curl.exe"); err != nil {
+		t.Skip("curl.exe is not available")
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/claude.exe":
+			w.Write([]byte("installer"))
+		case "/moved":
+			http.Redirect(w, r, "/claude.exe", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	for _, p := range []string{"/claude.exe", "/moved"} {
+		dest := filepath.Join(dir, "2.1.319", "claude.exe")
+		if err := download(srv.URL+p, dest); err != nil {
+			t.Fatalf("download(%s) = %v", p, err)
+		}
+		if raw, err := os.ReadFile(dest); err != nil || string(raw) != "installer" {
+			t.Errorf("download(%s) wrote %q, %v", p, raw, err)
+		}
+	}
+	if err := download(srv.URL+"/missing", filepath.Join(dir, "missing")); err == nil {
+		t.Error("download() succeeded on a 404")
+	}
+}
+
+func TestVerifySha256(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "claude.exe")
+	if err := os.WriteFile(path, []byte("installer"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sha256File(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySha256(path, strings.ToLower(got)); err != nil {
+		t.Errorf("verifySha256() with the file's own digest = %v", err)
+	}
+	if err := verifySha256(path, strings.Repeat("0", 64)); err == nil {
+		t.Error("verifySha256() accepted a different digest")
+	}
+}
+
+func TestVersionOutput(t *testing.T) {
+	t.Parallel()
+
+	for out, want := range map[string]string{
+		"codex-cli 0.167.0\n":           "0.167.0",
+		"codex-cli 0.161.0-alpha.8\r\n": "0.161.0-alpha.8",
+		"2.1.319 (Claude Code)\n":       "2.1.319",
+	} {
+		if got := versionOutputRe.FindString(out); got != want {
+			t.Errorf("version in %q = %q, want %q", out, got, want)
+		}
+	}
+}
+
+func TestCheckVersion(t *testing.T) {
+	t.Parallel()
+
+	curl, err := exec.LookPath("curl.exe")
+	if err != nil {
+		t.Skip("curl.exe is not available")
+	}
+	out, err := exec.Command(curl, "--version").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkVersion(curl, versionOutputRe.FindString(string(out))); err != nil {
+		t.Errorf("checkVersion() with curl's own version = %v", err)
+	}
+	if err := checkVersion(curl, "0.0.0"); err == nil || !strings.Contains(err.Error(), "want version 0.0.0") {
+		t.Errorf("checkVersion() with another version = %v, want a mismatch error", err)
 	}
 }
 

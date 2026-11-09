@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -29,14 +30,13 @@ type claudeManifest struct {
 	BuildDate string `json:"buildDate"`
 	Platforms map[string]struct {
 		Checksum string `json:"checksum"`
-		Size     int64  `json:"size"`
 	} `json:"platforms"`
 }
 
 var claudeVersionRe = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$`)
 
-// buildClaude points WinGet at the release's claude.exe, which it installs as
-// a portable package and checks against the manifest's sha256.
+// buildClaude downloads the release's claude.exe into DistRoot, verifies it,
+// and installs it as a portable package.
 func buildClaude(req buildRequest) (*build, error) {
 	version, err := resolveClaudeVersion(req.Version, req.Channel)
 	if err != nil {
@@ -55,9 +55,29 @@ func buildClaude(req buildRequest) (*build, error) {
 	if !ok || !hexDigestRe.MatchString(p.Checksum) {
 		return nil, fmt.Errorf("the Claude Code %s release manifest lists no sha256 for %s", version, platform)
 	}
-	url := fmt.Sprintf("%s/%s/%s/claude.exe", claudeReleasesURL, version, platform)
 	sha := strings.ToUpper(p.Checksum)
-	info("%s  %.1f MB  sha256 %s...", url, float64(p.Size)/(1<<20), sha[:16])
+	dest := filepath.Join(req.DistRoot, version, "claude.exe")
+
+	reused := false
+	if !req.Force {
+		got, err := sha256File(dest)
+		reused = err == nil && got == sha
+	}
+	if reused {
+		step("Reusing %s", rel(req.RepoRoot, dest))
+	} else {
+		step("Downloading claude.exe for %s", platform)
+		if err := download(fmt.Sprintf("%s/%s/%s/claude.exe", claudeReleasesURL, version, platform), dest); err != nil {
+			return nil, err
+		}
+		if err := verifySha256(dest, sha); err != nil {
+			return nil, err
+		}
+		if err := checkVersion(dest, version); err != nil {
+			return nil, err
+		}
+	}
+	info("%s  sha256 %s...", rel(req.RepoRoot, dest), sha[:16])
 
 	notes, err := claudeReleaseNotes(version)
 	if err != nil {
@@ -68,9 +88,9 @@ func buildClaude(req buildRequest) (*build, error) {
 		InstallerType: "portable",
 		Installer: installerEntry{
 			Architecture:    req.Arch,
-			InstallerUrl:    url,
 			InstallerSha256: sha,
 		},
+		File:            dest,
 		ReleaseDate:     isoDate(m.BuildDate),
 		ReleaseNotes:    notes,
 		ReleaseNotesUrl: "https://github.com/anthropics/claude-code/blob/HEAD/CHANGELOG.md#" + strings.ReplaceAll(version, ".", ""),

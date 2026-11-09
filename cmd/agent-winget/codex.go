@@ -4,21 +4,16 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // codexTool packages Codex the way the official installer at
@@ -85,7 +80,7 @@ func buildCodex(req buildRequest) (*build, error) {
 	}
 	info("version %s (tag %s) from %s", release.Version, release.tag(), release.Source)
 
-	pkg, err := buildPackage(req.RepoRoot, arch, release, req.Force)
+	pkg, err := buildPackage(req, arch, release)
 	if err != nil {
 		return nil, err
 	}
@@ -104,7 +99,7 @@ func buildCodex(req buildRequest) (*build, error) {
 			NestedInstallerFiles: pkg.Nested,
 			Dependencies:         arch.Dependencies,
 		},
-		Archive:         pkg.Path,
+		File:            pkg.Path,
 		ReleaseDate:     date,
 		ReleaseNotes:    notes,
 		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/releases/tag/%s", codexRepo, release.tag()),
@@ -490,28 +485,27 @@ type localPackage struct {
 	Nested []nestedFile
 }
 
-func buildPackage(repoRoot string, arch codexArch, release *codexRelease, force bool) (localPackage, error) {
+func buildPackage(req buildRequest, arch codexArch, release *codexRelease) (localPackage, error) {
 	sel, err := selectAssets(release, arch)
 	if err != nil {
 		return localPackage{}, err
 	}
-	distDir := filepath.Join(repoRoot, "dist", "codex", release.Version)
-	dest := filepath.Join(distDir, arch.archiveName())
+	dest := filepath.Join(req.DistRoot, release.Version, arch.archiveName())
 
 	var pkg localPackage
 	reused := false
-	if !force {
+	if !req.Force {
 		pkg, reused = existingPackage(dest, sel.Layout)
 	}
 	if reused {
-		step("Reusing the archive in %s", rel(repoRoot, distDir))
+		step("Reusing %s", rel(req.RepoRoot, dest))
 	} else {
 		step("Building %s from %s", arch.archiveName(), sel.Package.Name)
 		if pkg, err = assemble(release, sel, dest); err != nil {
 			return localPackage{}, err
 		}
 	}
-	info("%s  sha256 %s  %d nested files", rel(repoRoot, pkg.Path), pkg.Sha256[:16]+"...", len(pkg.Nested))
+	info("%s  sha256 %s  %d nested files", rel(req.RepoRoot, pkg.Path), pkg.Sha256[:16]+"...", len(pkg.Nested))
 	return pkg, nil
 }
 
@@ -579,15 +573,10 @@ func assemble(release *codexRelease, sel *assetSelection, dest string) (localPac
 	if err := sel.Layout.checkComplete(names); err != nil {
 		return localPackage{}, fmt.Errorf("%s: %w", sel.Package.Name, err)
 	}
-	entrypoint := filepath.Join(staging, filepath.FromSlash(sel.Layout.Entrypoint))
-	got, err := binaryVersion(entrypoint)
-	if err != nil {
-		return localPackage{}, fmt.Errorf("%s --version: %w", sel.Layout.Entrypoint, err)
+	info("%s layout verified", sel.Layout.Name)
+	if err := checkVersion(filepath.Join(staging, filepath.FromSlash(sel.Layout.Entrypoint)), release.Version); err != nil {
+		return localPackage{}, err
 	}
-	if got != release.Version {
-		return localPackage{}, fmt.Errorf("%s reports version %s, want %s", sel.Layout.Entrypoint, got, release.Version)
-	}
-	info("%s layout verified, %s reports %s", sel.Layout.Name, sel.Layout.Entrypoint, got)
 
 	if err := writeZip(staging, names, dest); err != nil {
 		return localPackage{}, err
@@ -608,20 +597,11 @@ func assemble(release *codexRelease, sel *assetSelection, dest string) (localPac
 // and a GitHub copy that does not match is checked against GitHub's digest.
 func fetchVerified(release *codexRelease, src assetSource, want, dest string, check func(string) error) error {
 	verify := func(want string) error {
-		got, err := sha256File(dest)
-		if err != nil {
+		if err := verifySha256(dest, want); err != nil {
 			return err
 		}
-		if !strings.EqualFold(got, want) {
-			return fmt.Errorf("%s: sha256 mismatch: got %s, want %s", src.Name, strings.ToLower(got), want)
-		}
 		if check != nil {
-			if err := check(dest); err != nil {
-				return err
-			}
-		}
-		if fi, err := os.Stat(dest); err == nil {
-			info("%-46s %6.1f MB  sha256 verified", src.Name, float64(fi.Size())/(1<<20))
+			return check(dest)
 		}
 		return nil
 	}
@@ -652,20 +632,6 @@ func fetchVerified(release *codexRelease, src assetSource, want, dest string, ch
 		return fmt.Errorf("asset %q not found in the GitHub release", src.Name)
 	}
 	return verify(ghSrc.Sha256)
-}
-
-var downloadClient = &http.Client{Timeout: 300 * time.Second}
-
-func download(url, dest string) error {
-	resp, err := downloadClient.Get(url)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GET %s returned %s", url, resp.Status)
-	}
-	return writeFile(dest, resp.Body)
 }
 
 // sumsDigest returns the digest a codex-package_SHA256SUMS file lists for asset.
@@ -800,20 +766,6 @@ func addZipFile(zw *zip.Writer, dir, name string) error {
 	return err
 }
 
-var versionOutputRe = regexp.MustCompile(`([0-9][0-9A-Za-z.+-]*)$`)
-
-func binaryVersion(exe string) (string, error) {
-	out, err := exec.Command(exe, "--version").Output()
-	if err != nil {
-		return "", err
-	}
-	m := versionOutputRe.FindStringSubmatch(strings.TrimSpace(string(out)))
-	if m == nil {
-		return "", fmt.Errorf("unrecognized output %q", strings.TrimSpace(string(out)))
-	}
-	return m[1], nil
-}
-
 // nestedFiles exposes the files next to the entrypoint, the directory
 // install.ps1 puts on PATH, and aliases the entrypoint as codex.
 func nestedFiles(names []string, layout packageLayout) ([]nestedFile, error) {
@@ -836,17 +788,4 @@ func nestedFiles(names []string, layout packageLayout) ([]nestedFile, error) {
 		return nil, fmt.Errorf("entrypoint %q not found in the %s", layout.Entrypoint, layout.Name)
 	}
 	return nested, nil
-}
-
-func sha256File(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
 }
