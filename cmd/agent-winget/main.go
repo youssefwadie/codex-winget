@@ -79,19 +79,13 @@ type build struct {
 	ReleaseNotesUrl string
 }
 
+// manifestData is what the manifest templates render.
 type manifestData struct {
 	PackageIdentifier string
-	PackageVersion    string
+	Command           string
 	ManifestVersion   string
 	DefaultLocale     string
-
-	InstallerType       string
-	NestedInstallerType string
-	Command             string
-	ReleaseDate         string
-	Installers          []installerEntry
-	ReleaseNotes        string
-	ReleaseNotesUrl     string
+	build
 }
 
 type installerEntry struct {
@@ -190,8 +184,8 @@ usage:
 tools:
 `)
 	for _, t := range tools {
-		fmt.Fprintf(w, "  %-8s %s (%s); channels: %s (default), %s\n",
-			t.Name, t.Title, t.Identifier, t.Channels[0], strings.Join(t.Channels[1:], ", "))
+		channels := append([]string{t.Channels[0] + " (default)"}, t.Channels[1:]...)
+		fmt.Fprintf(w, "  %-8s %s (%s); channels: %s\n", t.Name, t.Title, t.Identifier, strings.Join(channels, ", "))
 	}
 	fmt.Fprint(w, `
 examples:
@@ -233,17 +227,11 @@ func run(t tool, o options) error {
 
 	outDir := manifestDir(o.OutRoot, t.Identifier, b.Version)
 	data := manifestData{
-		PackageIdentifier:   t.Identifier,
-		PackageVersion:      b.Version,
-		ManifestVersion:     manifestVersion,
-		DefaultLocale:       defaultLocale,
-		InstallerType:       b.InstallerType,
-		NestedInstallerType: b.NestedInstallerType,
-		Command:             t.Command,
-		ReleaseDate:         b.ReleaseDate,
-		Installers:          []installerEntry{b.Installer},
-		ReleaseNotes:        b.ReleaseNotes,
-		ReleaseNotesUrl:     b.ReleaseNotesUrl,
+		PackageIdentifier: t.Identifier,
+		Command:           t.Command,
+		ManifestVersion:   manifestVersion,
+		DefaultLocale:     defaultLocale,
+		build:             *b,
 	}
 	step("Writing manifests to %s", rel(repoRoot, outDir))
 	if err := writeManifests(repoRoot, t.Name, outDir, data); err != nil {

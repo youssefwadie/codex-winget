@@ -1,9 +1,5 @@
 package main
 
-// Codex release resolution, asset selection, download verification and the
-// package layout follow the official installer at
-// https://chatgpt.com/codex/install.ps1.
-
 import (
 	"archive/tar"
 	"archive/zip"
@@ -25,16 +21,20 @@ import (
 	"time"
 )
 
+// codexTool packages Codex the way the official installer at
+// https://chatgpt.com/codex/install.ps1 installs it: release resolution, asset
+// selection, download verification and the package layout all follow it.
 var codexTool = tool{
 	Name:       "codex",
 	Title:      "OpenAI Codex CLI",
 	Identifier: "OpenAI.Codex",
-	Command:    "codex",
+	Command:    codexCommand,
 	Channels:   []string{"stable", "any"},
 	Build:      buildCodex,
 }
 
 const (
+	codexCommand       = "codex"
 	codexRepo          = "openai/codex"
 	codexTagPrefix     = "rust-v"
 	codexReleasesURL   = "https://releases.openai.com/codex"
@@ -77,7 +77,7 @@ func (a codexArch) archiveName() string {
 func buildCodex(req buildRequest) (*build, error) {
 	arch, ok := codexArches[req.Arch]
 	if !ok {
-		return nil, fmt.Errorf("Codex has no %s build", req.Arch)
+		return nil, fmt.Errorf("no Codex build for %s", req.Arch)
 	}
 	release, err := resolveRelease(req.Version, req.Channel, arch)
 	if err != nil {
@@ -90,7 +90,11 @@ func buildCodex(req buildRequest) (*build, error) {
 		return nil, err
 	}
 
-	b := &build{
+	date, notes, err := codexReleaseNotes(release)
+	if err != nil {
+		info("release date and notes unavailable (%v); continuing without them", err)
+	}
+	return &build{
 		Version:             release.Version,
 		InstallerType:       "zip",
 		NestedInstallerType: "portable",
@@ -101,19 +105,21 @@ func buildCodex(req buildRequest) (*build, error) {
 			Dependencies:         arch.Dependencies,
 		},
 		Archive:         pkg.Path,
+		ReleaseDate:     date,
+		ReleaseNotes:    notes,
 		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/releases/tag/%s", codexRepo, release.tag()),
-	}
-	notes := release
+	}, nil
+}
+
+// codexReleaseNotes returns the release date and notes from GitHub Releases,
+// which unlike releases.openai.com publishes both.
+func codexReleaseNotes(release *codexRelease) (date, notes string, err error) {
 	if release.Source != sourceGitHub {
-		notes, err = releaseFromGitHub(release.Version)
+		if release, err = releaseFromGitHub(release.Version); err != nil {
+			return "", "", err
+		}
 	}
-	if err != nil {
-		info("release date and notes unavailable (%v); continuing without them", err)
-	} else {
-		b.ReleaseDate = isoDate(notes.Doc.PublishedAt)
-		b.ReleaseNotes = cleanNotes(notes.Doc.Body, releaseNotesMaxLength)
-	}
-	return b, nil
+	return isoDate(release.Doc.PublishedAt), cleanNotes(release.Doc.Body, releaseNotesMaxLength), nil
 }
 
 // packageLayout is one of the release layouts install.ps1 installs.
@@ -231,6 +237,8 @@ type assetSource struct {
 	FallbackURL string
 	Sha256      string
 }
+
+var digestRe = regexp.MustCompile(`^sha256:([0-9a-fA-F]{64})$`)
 
 // asset reports where to download name from and its expected digest. Assets
 // listed by releases.openai.com fall back to GitHub Releases.
@@ -476,10 +484,6 @@ func sign(n int) int {
 	return 0
 }
 
-var downloadClient = &http.Client{Timeout: 300 * time.Second}
-
-var digestRe = regexp.MustCompile(`^sha256:([0-9a-fA-F]{64})$`)
-
 type localPackage struct {
 	Path   string
 	Sha256 string
@@ -649,6 +653,8 @@ func fetchVerified(release *codexRelease, src assetSource, want, dest string, ch
 	}
 	return verify(ghSrc.Sha256)
 }
+
+var downloadClient = &http.Client{Timeout: 300 * time.Second}
 
 func download(url, dest string) error {
 	resp, err := downloadClient.Get(url)
@@ -821,7 +827,7 @@ func nestedFiles(names []string, layout packageLayout) ([]nestedFile, error) {
 		}
 		nf := nestedFile{RelativeFilePath: strings.ReplaceAll(n, "/", `\`)}
 		if n == layout.Entrypoint {
-			nf.PortableCommandAlias = "codex"
+			nf.PortableCommandAlias = codexCommand
 			aliased = true
 		}
 		nested = append(nested, nf)

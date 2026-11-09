@@ -1,15 +1,14 @@
 package main
 
-// Claude Code release resolution and verification follow the official
-// installer at https://claude.ai/install.ps1: a channel names the version,
-// and <version>/manifest.json lists each platform binary's sha256.
-
 import (
 	"fmt"
 	"regexp"
 	"strings"
 )
 
+// claudeTool resolves and verifies Claude Code the way the official installer
+// at https://claude.ai/install.ps1 does: a channel names the version, and
+// <version>/manifest.json lists each platform binary's sha256.
 var claudeTool = tool{
 	Name:       "claude",
 	Title:      "Claude Code",
@@ -57,7 +56,8 @@ func buildClaude(req buildRequest) (*build, error) {
 		return nil, fmt.Errorf("the Claude Code %s release manifest lists no sha256 for %s", version, platform)
 	}
 	url := fmt.Sprintf("%s/%s/%s/claude.exe", claudeReleasesURL, version, platform)
-	info("%s  %.1f MB  sha256 %s...", url, float64(p.Size)/(1<<20), strings.ToUpper(p.Checksum[:16]))
+	sha := strings.ToUpper(p.Checksum)
+	info("%s  %.1f MB  sha256 %s...", url, float64(p.Size)/(1<<20), sha[:16])
 
 	notes, err := claudeReleaseNotes(version)
 	if err != nil {
@@ -69,7 +69,7 @@ func buildClaude(req buildRequest) (*build, error) {
 		Installer: installerEntry{
 			Architecture:    req.Arch,
 			InstallerUrl:    url,
-			InstallerSha256: strings.ToUpper(p.Checksum),
+			InstallerSha256: sha,
 		},
 		ReleaseDate:     isoDate(m.BuildDate),
 		ReleaseNotes:    notes,
@@ -95,7 +95,7 @@ func resolveClaudeVersion(want, channel string) (string, error) {
 	}
 	version = strings.TrimSpace(body)
 	if !claudeVersionRe.MatchString(version) {
-		return "", fmt.Errorf("the Claude Code %s channel returned %q, not a version (downloads.claude.ai may be unreachable or unavailable in your region)", channel, truncate(version, 80))
+		return "", fmt.Errorf("the Claude Code %s channel returned %.80q, not a version (downloads.claude.ai may be unreachable or unavailable in your region)", channel, version)
 	}
 	info("version %s from the %s channel", version, channel)
 	return version, nil
@@ -133,11 +133,4 @@ func changelogSection(changelog, version string) (string, bool) {
 		return "", false
 	}
 	return strings.Join(lines[start:], "\n"), true
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }

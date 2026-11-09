@@ -88,16 +88,12 @@ func TestManifestDir(t *testing.T) {
 func TestWriteManifestsCodex(t *testing.T) {
 	t.Parallel()
 
-	data := manifestData{
-		PackageIdentifier:   codexTool.Identifier,
-		PackageVersion:      "1.2.3",
-		ManifestVersion:     manifestVersion,
-		DefaultLocale:       defaultLocale,
+	outDir := writeTestManifests(t, codexTool, build{
+		Version:             "1.2.3",
 		InstallerType:       "zip",
 		NestedInstallerType: "portable",
-		Command:             codexTool.Command,
 		ReleaseDate:         "2026-08-28",
-		Installers: []installerEntry{{
+		Installer: installerEntry{
 			Architecture:    "x64",
 			InstallerUrl:    "http://127.0.0.1:8797/codex.zip",
 			InstallerSha256: strings.Repeat("A", 64),
@@ -106,9 +102,8 @@ func TestWriteManifestsCodex(t *testing.T) {
 				PortableCommandAlias: "codex",
 			}},
 			Dependencies: []string{"Example.Dependency"},
-		}},
-	}
-	outDir := writeTestManifests(t, codexTool, data)
+		},
+	})
 
 	assertFileContains(t, filepath.Join(outDir, "OpenAI.Codex.yaml"),
 		"PackageIdentifier: OpenAI.Codex",
@@ -129,23 +124,18 @@ func TestWriteManifestsCodex(t *testing.T) {
 func TestWriteManifestsClaude(t *testing.T) {
 	t.Parallel()
 
-	data := manifestData{
-		PackageIdentifier: claudeTool.Identifier,
-		PackageVersion:    "2.1.319",
-		ManifestVersion:   manifestVersion,
-		DefaultLocale:     defaultLocale,
-		InstallerType:     "portable",
-		Command:           claudeTool.Command,
-		ReleaseDate:       "2026-11-05",
-		Installers: []installerEntry{{
+	outDir := writeTestManifests(t, claudeTool, build{
+		Version:       "2.1.319",
+		InstallerType: "portable",
+		ReleaseDate:   "2026-11-05",
+		Installer: installerEntry{
 			Architecture:    "x64",
 			InstallerUrl:    "https://downloads.claude.ai/claude-code-releases/2.1.319/win32-x64/claude.exe",
 			InstallerSha256: strings.Repeat("B", 64),
-		}},
+		},
 		ReleaseNotes:    "- Added a\n- Fixed b",
 		ReleaseNotesUrl: "https://github.com/anthropics/claude-code/blob/HEAD/CHANGELOG.md#21319",
-	}
-	outDir := writeTestManifests(t, claudeTool, data)
+	})
 
 	assertFileContains(t, filepath.Join(outDir, "Anthropic.ClaudeCode.yaml"),
 		"PackageIdentifier: Anthropic.ClaudeCode",
@@ -164,11 +154,18 @@ func TestWriteManifestsClaude(t *testing.T) {
 	)
 }
 
-func writeTestManifests(t *testing.T, tl tool, data manifestData) string {
+func writeTestManifests(t *testing.T, tl tool, b build) string {
 	t.Helper()
 	repoRoot, err := findRepoRoot()
 	if err != nil {
 		t.Fatal(err)
+	}
+	data := manifestData{
+		PackageIdentifier: tl.Identifier,
+		Command:           tl.Command,
+		ManifestVersion:   manifestVersion,
+		DefaultLocale:     defaultLocale,
+		build:             b,
 	}
 	outDir := t.TempDir()
 	if err := writeManifests(repoRoot, tl.Name, outDir, data); err != nil {
