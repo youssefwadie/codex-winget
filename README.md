@@ -112,8 +112,9 @@ Codex follows the official
 - The release is unpacked in the installer's layout (`bin\`, `codex-path\`,
   `codex-resources\`) and repacked as a zip, since WinGet cannot install a
   `.tar.gz`. The layout is kept whole because the app-server daemon refuses
-  packages with missing files, including `codex-path\rg.exe`; the single-binary
-  zip that winget-pkgs installs lacks them.
+  packages with missing files, including `codex-path\rg.exe`. The zip that
+  winget-pkgs installs also contains the full package, adapted to its root-level
+  executable layout.
 - The manifest exposes `bin\codex.exe` as `codex`.
 
 ### Claude Code
