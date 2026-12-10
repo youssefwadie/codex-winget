@@ -37,6 +37,69 @@ func TestVersionFromTag(t *testing.T) {
 	}
 }
 
+func TestCodexDaemonVersion(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	if v, err := codexDaemonVersion(home); v != "" || err != nil {
+		t.Errorf("codexDaemonVersion() without a daemon = %q, %v; want \"\", nil", v, err)
+	}
+
+	current := filepath.Join(home, "packages", "app-server-daemon", "current")
+	if err := os.MkdirAll(current, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := codexDaemonVersion(home); err == nil {
+		t.Errorf("codexDaemonVersion() without codex-package.json = %q, nil; want an error", v)
+	}
+
+	metadata := filepath.Join(current, "codex-package.json")
+	for raw, want := range map[string]string{
+		`{"layoutVersion": 1, "version": "0.175.0", "entrypoint": "bin/codex.exe"}`: "0.175.0",
+		`{"layoutVersion": 1}`: "",
+		`{"version": `:         "",
+	} {
+		if err := os.WriteFile(metadata, []byte(raw), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		v, err := codexDaemonVersion(home)
+		if want != "" && (v != want || err != nil) {
+			t.Errorf("codexDaemonVersion() with %s = %q, %v; want %s", raw, v, err, want)
+		}
+		if want == "" && err == nil {
+			t.Errorf("codexDaemonVersion() with %s = %q, nil; want an error", raw, v)
+		}
+	}
+}
+
+func TestInCodexPackage(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	packaged := filepath.Join(dir, "package", "bin", "codex.exe")
+	legacy := filepath.Join(dir, "legacy", "codex.exe")
+	for _, f := range []string{packaged, legacy, filepath.Join(dir, "package", "codex-package.json")} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !inCodexPackage(packaged) {
+		t.Errorf("inCodexPackage(%s) = false, want true", packaged)
+	}
+	if inCodexPackage(legacy) {
+		t.Errorf("inCodexPackage(%s) = true, want false", legacy)
+	}
+	link := filepath.Join(dir, "codex.exe")
+	if err := os.Symlink(packaged, link); err != nil {
+		t.Logf("skipping the symlink case: %v", err)
+	} else if !inCodexPackage(link) {
+		t.Errorf("inCodexPackage(%s), a link to %s, = false, want true", link, packaged)
+	}
+}
+
 func TestCompareVersions(t *testing.T) {
 	t.Parallel()
 

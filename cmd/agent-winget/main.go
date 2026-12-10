@@ -45,6 +45,9 @@ type tool struct {
 	// Channels lists the accepted -channel values. The first is the default.
 	Channels []string
 	Build    func(buildRequest) (*build, error)
+	// AfterInstall, if set, runs once WinGet has installed version. Its
+	// errors are warnings: the package is installed either way.
+	AfterInstall func(version string) error
 }
 
 var tools = []tool{codexTool, claudeTool}
@@ -270,6 +273,11 @@ func run(t tool, o options) error {
 		return fmt.Errorf("install failed: %w", err)
 	}
 	step("Installed %s %s", t.Identifier, b.Version)
+	if t.AfterInstall != nil {
+		if err := t.AfterInstall(b.Version); err != nil {
+			fmt.Fprintf(os.Stderr, "\nwarning: %v\n", err)
+		}
+	}
 	return nil
 }
 

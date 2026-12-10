@@ -4,10 +4,13 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -20,12 +23,13 @@ import (
 // https://chatgpt.com/codex/install.ps1 installs it: release resolution, asset
 // selection, download verification and the package layout all follow it.
 var codexTool = tool{
-	Name:       "codex",
-	Title:      "OpenAI Codex CLI",
-	Identifier: "OpenAI.Codex",
-	Command:    codexCommand,
-	Channels:   []string{"stable", "any"},
-	Build:      buildCodex,
+	Name:         "codex",
+	Title:        "OpenAI Codex CLI",
+	Identifier:   "OpenAI.Codex",
+	Command:      codexCommand,
+	Channels:     []string{"stable", "any"},
+	Build:        buildCodex,
+	AfterInstall: refreshCodexDaemon,
 }
 
 const (
@@ -104,6 +108,111 @@ func buildCodex(req buildRequest) (*build, error) {
 		ReleaseNotes:    notes,
 		ReleaseNotesUrl: fmt.Sprintf("https://github.com/%s/releases/tag/%s", codexRepo, release.tag()),
 	}, nil
+}
+
+// refreshCodexDaemon makes Codex's app-server daemon run the version just
+// installed, older or newer, so that it matches the CLI. The daemon runs its
+// own copy of a CLI package from CODEX_HOME, which WinGet upgrades leave
+// behind. Without a daemon there is nothing to do: Codex copies the installed
+// package when it first starts one.
+func refreshCodexDaemon(version string) error {
+	home, err := codexHome()
+	if err != nil {
+		return err
+	}
+	running, err := codexDaemonVersion(home)
+	if err != nil {
+		return fmt.Errorf("left the Codex app-server daemon alone, since its version is unknown: %w", err)
+	}
+	if running == "" || running == version {
+		return nil
+	}
+	codex, hasPackage, err := installedCodex(version)
+	if err != nil {
+		return fmt.Errorf("the Codex app-server daemon still runs %s: %w", running, err)
+	}
+	if !hasPackage {
+		info("Codex %s has no package for the app-server daemon to copy; the daemon keeps %s", version, running)
+		return nil
+	}
+	step("Updating the Codex app-server daemon from %s to %s", running, version)
+	// --from-cli copies the package of the codex that runs it. Without --yes,
+	// Codex asks first, and warns when restarting the daemon would interrupt
+	// work in it.
+	cmd := exec.Command(codex, "app-server", "daemon", "update", "--from-cli")
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("the Codex app-server daemon still runs %s (%v); update it with:\n  & %q app-server daemon update --from-cli", running, err, codex)
+	}
+	return nil
+}
+
+// installedCodex returns the codex.exe that WinGet linked for version, in the
+// user or machine Links directory, and whether it belongs to a Codex package.
+// Releases installed from the platform npm package have none.
+func installedCodex(version string) (exe string, hasPackage bool, err error) {
+	var links []string
+	if dir := os.Getenv("LOCALAPPDATA"); dir != "" {
+		links = append(links, filepath.Join(dir, "Microsoft", "WinGet", "Links"))
+	}
+	if dir := os.Getenv("ProgramFiles"); dir != "" {
+		links = append(links, filepath.Join(dir, "WinGet", "Links"))
+	}
+	for _, dir := range links {
+		link := filepath.Join(dir, codexCommand+".exe")
+		if _, err := os.Stat(link); err != nil || checkVersion(link, version) != nil {
+			continue
+		}
+		return link, inCodexPackage(link), nil
+	}
+	return "", false, fmt.Errorf("found no codex.exe %s in %s", version, strings.Join(links, " or "))
+}
+
+// inCodexPackage reports whether exe, or the file it links to, is the
+// bin\codex.exe of a Codex package.
+func inCodexPackage(exe string) bool {
+	target, err := filepath.EvalSymlinks(exe)
+	if err != nil || filepath.Base(filepath.Dir(target)) != "bin" {
+		return false
+	}
+	_, err = os.Stat(filepath.Join(filepath.Dir(filepath.Dir(target)), "codex-package.json"))
+	return err == nil
+}
+
+// codexHome is Codex's state directory.
+func codexHome() (string, error) {
+	if home := os.Getenv("CODEX_HOME"); home != "" {
+		return home, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".codex"), nil
+}
+
+// codexDaemonVersion returns the version of the package Codex's app-server
+// daemon runs, or "" when the daemon has no package.
+func codexDaemonVersion(codexHome string) (string, error) {
+	current := filepath.Join(codexHome, "packages", "app-server-daemon", "current")
+	if _, err := os.Lstat(current); errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	metadata := filepath.Join(current, "codex-package.json")
+	raw, err := os.ReadFile(metadata)
+	if err != nil {
+		return "", err
+	}
+	var pkg struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &pkg); err != nil {
+		return "", fmt.Errorf("%s: %w", metadata, err)
+	}
+	if pkg.Version == "" {
+		return "", fmt.Errorf("%s names no version", metadata)
+	}
+	return pkg.Version, nil
 }
 
 // codexReleaseNotes returns the release date and notes from GitHub Releases,

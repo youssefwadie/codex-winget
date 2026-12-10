@@ -116,6 +116,14 @@ Codex follows the official
   winget-pkgs installs also contains the full package, adapted to its root-level
   executable layout.
 - The manifest exposes `bin\codex.exe` as `codex`.
+- Codex's app-server daemon runs its own copy of a CLI package, from
+  `%USERPROFILE%\.codex\packages\app-server-daemon`, which WinGet upgrades
+  leave behind. If that copy is another version, older or newer, the install
+  runs the installed `codex app-server daemon update --from-cli`. Codex asks
+  before it copies the package, and warns when restarting a running daemon
+  would interrupt work in it. The copy is pinned, so Codex's own updater
+  leaves it alone. Codex refuses to update from an elevated shell or without a
+  terminal to ask in; agent-winget then prints the command to run.
 
 ### Claude Code
 
